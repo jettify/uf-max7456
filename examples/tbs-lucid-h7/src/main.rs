@@ -65,6 +65,7 @@ async fn main(_spawner: Spawner) {
                 Error::NvrBusyTimeout => info!("OSD NVR busy timeout"),
                 Error::Spi(_) => info!("OSD SPI transaction failed"),
                 Error::Config(_) => info!("InvalidConfig"),
+                Error::InputTooLong { .. } => info!("InputTooLong"),
                 Error::OutOfBounds { .. } | Error::InvalidCoordinate { .. } => {
                     info!("OSD internal state error")
                 }

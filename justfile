@@ -74,3 +74,7 @@ ci:
   cargo build --release
   cargo test --release --all-features
   cargo test --release --examples
+
+[group('test')]
+ci-stm32:
+  cargo check --release --manifest-path examples/tbs-lucid-h7/Cargo.toml --target thumbv7em-none-eabihf
