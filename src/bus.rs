@@ -13,7 +13,10 @@ use crate::config::VideoMode;
 use crate::error::ConfigError;
 use crate::error::ConfigField;
 use crate::error::Error;
+use crate::error::ScreenError;
 use crate::registers;
+use crate::registers::sanitize_display_byte;
+use crate::screen::{FlushState, Screen};
 
 const NVR_BUSY_POLL_TRIES: u16 = 32;
 
@@ -44,6 +47,10 @@ pub struct DisplayPosition {
 impl DisplayPosition {
     pub const fn index(self) -> u16 {
         self.index
+    }
+
+    pub(crate) const fn from_index(index: u16) -> Self {
+        Self { index }
     }
 }
 
@@ -141,12 +148,22 @@ impl<SPI> Max7456Async<SPI, Configured> {
         self.state.runtime.geometry
     }
 
-    pub fn position(
-        &self,
-        x: u8,
-        y: u8,
-    ) -> Result<DisplayPosition, Error<core::convert::Infallible>> {
-        display_position(self.geometry(), x, y)
+    pub fn position(&self, x: u8, y: u8) -> Result<DisplayPosition, ScreenError> {
+        self.geometry()
+            .index(x, y)
+            .map(DisplayPosition::from_index)
+            .ok_or_else(|| {
+                ScreenError::invalid_coordinate(
+                    x,
+                    y,
+                    self.geometry().columns(),
+                    self.geometry().rows(),
+                )
+            })
+    }
+
+    pub fn screen(&self) -> Screen {
+        Screen::new(self.geometry())
     }
 }
 
@@ -184,12 +201,22 @@ impl<SPI> Max7456Blocking<SPI, Configured> {
         self.state.runtime.geometry
     }
 
-    pub fn position(
-        &self,
-        x: u8,
-        y: u8,
-    ) -> Result<DisplayPosition, Error<core::convert::Infallible>> {
-        display_position(self.geometry(), x, y)
+    pub fn position(&self, x: u8, y: u8) -> Result<DisplayPosition, ScreenError> {
+        self.geometry()
+            .index(x, y)
+            .map(DisplayPosition::from_index)
+            .ok_or_else(|| {
+                ScreenError::invalid_coordinate(
+                    x,
+                    y,
+                    self.geometry().columns(),
+                    self.geometry().rows(),
+                )
+            })
+    }
+
+    pub fn screen(&self) -> Screen {
+        Screen::new(self.geometry())
     }
 }
 
@@ -360,6 +387,26 @@ where
         self.raw_write_register(registers::DMM, dmm | registers::DMM_CLEAR_DISPLAY)
             .await?;
         self.restore_dmm().await
+    }
+
+    /// Write the next contiguous dirty run, resizing the screen to match the driver if needed.
+    pub async fn flush_next(
+        &mut self,
+        screen: &mut Screen,
+    ) -> Result<FlushState, Error<SPI::Error>> {
+        let Some((start, values)) = screen.dirty_run(self.geometry()) else {
+            return Ok(FlushState::NoChange);
+        };
+        let end = start + values.len();
+        self.write_display_run_at(DisplayPosition::from_index(start as u16), values)
+            .await?;
+        Ok(screen.commit_run(start, end))
+    }
+
+    /// Write all dirty cells to the display.
+    pub async fn flush(&mut self, screen: &mut Screen) -> Result<(), Error<SPI::Error>> {
+        while matches!(self.flush_next(screen).await?, FlushState::Partial) {}
+        Ok(())
     }
 
     pub async fn write_display_byte(
@@ -607,6 +654,22 @@ where
         self.restore_dmm()
     }
 
+    /// Write the next contiguous dirty run, resizing the screen to match the driver if needed.
+    pub fn flush_next(&mut self, screen: &mut Screen) -> Result<FlushState, Error<SPI::Error>> {
+        let Some((start, values)) = screen.dirty_run(self.geometry()) else {
+            return Ok(FlushState::NoChange);
+        };
+        let end = start + values.len();
+        self.write_display_run_at(DisplayPosition::from_index(start as u16), values)?;
+        Ok(screen.commit_run(start, end))
+    }
+
+    /// Write all dirty cells to the display.
+    pub fn flush(&mut self, screen: &mut Screen) -> Result<(), Error<SPI::Error>> {
+        while matches!(self.flush_next(screen)?, FlushState::Partial) {}
+        Ok(())
+    }
+
     pub fn write_display_byte(
         &mut self,
         position: DisplayPosition,
@@ -785,11 +848,11 @@ fn toggled_dmm(dmm: u8, invert: bool) -> u8 {
     }
 }
 
-fn row_end(geometry: ScreenGeometry, y: u8) -> u16 {
-    (y as u16 + 1) * geometry.columns as u16
+pub(crate) fn row_end(geometry: ScreenGeometry, y: u8) -> u16 {
+    (y as u16 + 1) * geometry.columns() as u16
 }
 
-fn write_text_position<SpiError>(
+pub(crate) fn write_text_position<SpiError>(
     geometry: ScreenGeometry,
     x: u8,
     y: u8,
@@ -813,7 +876,7 @@ fn write_text_position<SpiError>(
     Ok(position)
 }
 
-fn check_display_range<SpiError>(
+pub(crate) fn check_display_range<SpiError>(
     geometry: ScreenGeometry,
     position: u16,
     len: u16,
@@ -821,13 +884,13 @@ fn check_display_range<SpiError>(
     let Some(end) = position.checked_add(len) else {
         return Err(Error::OutOfBounds {
             position,
-            len: geometry.len,
+            len: geometry.len(),
         });
     };
-    if end > geometry.len {
+    if end > geometry.len() {
         return Err(Error::OutOfBounds {
             position,
-            len: geometry.len,
+            len: geometry.len(),
         });
     }
     Ok(())
@@ -853,14 +916,6 @@ fn vos_from_offset(offset: i8) -> u8 {
     (16 - offset as i16) as u8
 }
 
-fn sanitize_display_byte(value: u8) -> u8 {
-    if value == registers::END_STRING {
-        b' '
-    } else {
-        value
-    }
-}
-
 fn display_slice_len<SpiError>(values: &[u8]) -> Result<u16, Error<SpiError>> {
     u16::try_from(values.len()).map_err(|_err| Error::InputTooLong {
         len: values.len(),
@@ -868,7 +923,7 @@ fn display_slice_len<SpiError>(values: &[u8]) -> Result<u16, Error<SpiError>> {
     })
 }
 
-fn display_position<SpiError>(
+pub(crate) fn display_position<SpiError>(
     geometry: ScreenGeometry,
     x: u8,
     y: u8,
@@ -878,8 +933,8 @@ fn display_position<SpiError>(
         None => Err(Error::InvalidCoordinate {
             x,
             y,
-            columns: geometry.columns,
-            rows: geometry.rows,
+            columns: geometry.columns(),
+            rows: geometry.rows(),
         }),
     }
 }
@@ -984,14 +1039,7 @@ mod test {
         let state = driver.state();
         assert_eq!(state.device_type, DeviceType::At7456e);
         assert_eq!(state.video_mode, VideoMode::Pal);
-        assert_eq!(
-            state.geometry,
-            ScreenGeometry {
-                columns: 30,
-                rows: 16,
-                len: 480
-            }
-        );
+        assert_eq!(state.geometry, VideoMode::Pal.geometry().unwrap());
         let mut spi = driver.release();
         spi.done();
     }
@@ -1005,7 +1053,7 @@ mod test {
         let driver = driver.init(&mut delay, test_config()).await.unwrap();
         let state = driver.state();
         assert_eq!(state.device_type, DeviceType::At7456e);
-        assert_eq!(state.geometry.len, 480);
+        assert_eq!(state.geometry.len(), 480);
         let mut spi = driver.release();
         spi.done();
     }
@@ -1037,8 +1085,8 @@ mod test {
         let driver = driver.init(&mut delay, config).unwrap();
         let state = driver.state();
         assert_eq!(state.video_mode, VideoMode::Ntsc);
-        assert_eq!(state.geometry.rows, 13);
-        assert_eq!(state.geometry.len, 390);
+        assert_eq!(state.geometry.rows(), 13);
+        assert_eq!(state.geometry.len(), 390);
         let mut spi = driver.release();
         spi.done();
     }
@@ -1184,6 +1232,160 @@ mod test {
         ));
         let mut spi = driver.release();
         spi.done();
+    }
+
+    #[test]
+    fn test_flush_next_blocking_flushes_incrementally() {
+        let config = test_config();
+        let mut expectations = init_success_expectations(registers::CMAL_CA8_BIT);
+        let spaces = vec![b' '; config.video_mode.geometry().unwrap().len() as usize];
+        push_display_run(&mut expectations, 0, &spaces);
+        push_display_run(&mut expectations, 0, b"AB");
+        push_display_byte(&mut expectations, 10, b'X');
+
+        let spi = SpiMock::new(&expectations);
+        let mut driver = Max7456Blocking::new(spi)
+            .init(&mut NoopDelay, config)
+            .unwrap();
+        let mut screen = driver.screen();
+        driver.flush(&mut screen).unwrap();
+        screen.write_bytes(0, 0, b"AB").unwrap();
+        screen.write_byte(10, 0, b'X').unwrap();
+
+        assert_eq!(driver.flush_next(&mut screen).unwrap(), FlushState::Partial);
+        assert_eq!(
+            driver.flush_next(&mut screen).unwrap(),
+            FlushState::Complete
+        );
+        assert_eq!(
+            driver.flush_next(&mut screen).unwrap(),
+            FlushState::NoChange
+        );
+        assert!(screen.is_clean());
+        driver.release().done();
+    }
+
+    #[test]
+    fn test_flush_blocking_redraws_after_direct_write() {
+        let config = Config {
+            video_mode: VideoMode::Ntsc,
+            ..test_config()
+        };
+        let mut expectations =
+            init_success_expectations_with_config(registers::CMAL_CA8_BIT, config, None);
+        let mut redraw = vec![b'A', 0];
+        redraw.resize(config.video_mode.geometry().unwrap().len() as usize, b' ');
+        push_display_run(&mut expectations, 0, &redraw);
+        push_display_byte(&mut expectations, 0, b'Q');
+        push_display_run(&mut expectations, 0, &redraw);
+
+        let spi = SpiMock::new(&expectations);
+        let mut driver = Max7456Blocking::new(spi)
+            .init(&mut NoopDelay, config)
+            .unwrap();
+        let mut screen = Screen::new(VideoMode::Pal.geometry().unwrap());
+        screen.write_bytes(0, 0, &[b'A', 0]).unwrap();
+        driver.flush(&mut screen).unwrap();
+        assert_eq!(screen.geometry(), driver.geometry());
+        assert!(screen.is_clean());
+
+        driver.write_char(0, 0, b'Q').unwrap();
+        screen.invalidate();
+        driver.flush(&mut screen).unwrap();
+        assert!(screen.is_clean());
+        driver.release().done();
+    }
+
+    #[futures_test::test]
+    async fn test_flush_next_async_flushes_incrementally() {
+        let config = test_config();
+        let mut expectations = init_success_expectations(registers::CMAL_CA8_BIT);
+        let spaces = vec![b' '; config.video_mode.geometry().unwrap().len() as usize];
+        push_display_run(&mut expectations, 0, &spaces);
+        push_display_run(&mut expectations, 0, b"AB");
+        push_display_byte(&mut expectations, 10, b'X');
+
+        let spi = SpiMock::new(&expectations);
+        let mut driver = Max7456Async::new(spi)
+            .init(&mut AsyncNoopDelay, config)
+            .await
+            .unwrap();
+        let mut screen = driver.screen();
+        driver.flush(&mut screen).await.unwrap();
+        screen.write_bytes(0, 0, b"AB").unwrap();
+        screen.write_byte(10, 0, b'X').unwrap();
+
+        assert_eq!(
+            driver.flush_next(&mut screen).await.unwrap(),
+            FlushState::Partial
+        );
+        assert_eq!(
+            driver.flush_next(&mut screen).await.unwrap(),
+            FlushState::Complete
+        );
+        assert_eq!(
+            driver.flush_next(&mut screen).await.unwrap(),
+            FlushState::NoChange
+        );
+        assert!(screen.is_clean());
+        driver.release().done();
+    }
+
+    #[futures_test::test]
+    async fn test_flush_async_redraws_after_direct_write() {
+        let config = Config {
+            video_mode: VideoMode::Ntsc,
+            ..test_config()
+        };
+        let mut expectations =
+            init_success_expectations_with_config(registers::CMAL_CA8_BIT, config, None);
+        let mut redraw = vec![b'A', 0];
+        redraw.resize(config.video_mode.geometry().unwrap().len() as usize, b' ');
+        push_display_run(&mut expectations, 0, &redraw);
+        push_display_byte(&mut expectations, 0, b'Q');
+        push_display_run(&mut expectations, 0, &redraw);
+
+        let spi = SpiMock::new(&expectations);
+        let mut driver = Max7456Async::new(spi)
+            .init(&mut AsyncNoopDelay, config)
+            .await
+            .unwrap();
+        let mut screen = Screen::new(VideoMode::Pal.geometry().unwrap());
+        screen.write_bytes(0, 0, &[b'A', 0]).unwrap();
+        driver.flush(&mut screen).await.unwrap();
+        assert_eq!(screen.geometry(), driver.geometry());
+        assert!(screen.is_clean());
+
+        driver.write_char(0, 0, b'Q').await.unwrap();
+        screen.invalidate();
+        driver.flush(&mut screen).await.unwrap();
+        assert!(screen.is_clean());
+        driver.release().done();
+    }
+
+    fn push_display_run(expectations: &mut Vec<SpiTransaction<u8>>, index: u16, values: &[u8]) {
+        push_write(expectations, registers::DMM, registers::DMM_AUTO_INCREMENT);
+        push_display_address(expectations, index);
+        for value in values {
+            push_write(expectations, registers::DMDI, *value);
+        }
+        expectations.extend([
+            SpiTransaction::transaction_start(),
+            SpiTransaction::write_vec(vec![registers::END_STRING]),
+            SpiTransaction::transaction_end(),
+        ]);
+        push_write(expectations, registers::DMM, 0);
+    }
+
+    fn push_display_byte(expectations: &mut Vec<SpiTransaction<u8>>, index: u16, value: u8) {
+        push_display_address(expectations, index);
+        push_write(expectations, registers::DMDI, value);
+    }
+
+    fn push_display_address(expectations: &mut Vec<SpiTransaction<u8>>, index: u16) {
+        let [high, low] = index.to_be_bytes();
+        push_write(expectations, registers::DMAH, high);
+        push_write(expectations, registers::DMAL, low);
     }
 
     fn test_config() -> Config {

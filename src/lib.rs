@@ -9,6 +9,7 @@ pub mod bus;
 pub mod config;
 pub mod error;
 pub mod registers;
+pub mod screen;
 
 pub use bus::Configured;
 pub use bus::DeviceType;
@@ -27,3 +28,8 @@ pub use config::VideoMode;
 pub use error::ConfigError;
 pub use error::ConfigField;
 pub use error::Error;
+pub use error::GeometryError;
+pub use error::ScreenError;
+pub use error::ScreenResult;
+pub use screen::FlushState;
+pub use screen::Screen;

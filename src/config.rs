@@ -1,5 +1,10 @@
+use core::convert::TryFrom;
+
 use crate::error::ConfigError;
 use crate::error::ConfigField;
+use crate::error::GeometryError;
+
+pub(crate) const MAX_SCREEN_CELLS: u16 = 480;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -12,32 +17,66 @@ pub enum VideoMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct ScreenGeometry {
-    pub columns: u8,
-    pub rows: u8,
-    pub len: u16,
+    columns: u8,
+    rows: u8,
+    len: u16,
 }
 
 impl VideoMode {
     pub const fn geometry(self) -> Option<ScreenGeometry> {
         match self {
-            Self::Pal => Some(ScreenGeometry {
-                columns: 30,
-                rows: 16,
-                len: 480,
-            }),
-            Self::Ntsc => Some(ScreenGeometry {
-                columns: 30,
-                rows: 13,
-                len: 390,
-            }),
+            Self::Pal => Some(ScreenGeometry::new_unchecked(30, 16)),
+            Self::Ntsc => Some(ScreenGeometry::new_unchecked(30, 13)),
             Self::Auto => None,
         }
     }
 }
 
 impl ScreenGeometry {
-    pub const fn cell_count(self) -> u16 {
+    pub const fn new(columns: u8, rows: u8) -> Result<Self, GeometryError> {
+        if columns == 0 {
+            return Err(GeometryError::ZeroColumns);
+        }
+
+        if rows == 0 {
+            return Err(GeometryError::ZeroRows);
+        }
+
+        let len = columns as u16 * rows as u16;
+        if len == 0 || len > MAX_SCREEN_CELLS {
+            return Err(GeometryError::TooLarge {
+                columns,
+                rows,
+                cells: len,
+                max: MAX_SCREEN_CELLS,
+            });
+        }
+
+        Ok(Self::new_unchecked(columns, rows))
+    }
+
+    const fn new_unchecked(columns: u8, rows: u8) -> Self {
+        Self {
+            columns,
+            rows,
+            len: columns as u16 * rows as u16,
+        }
+    }
+
+    pub const fn columns(self) -> u8 {
+        self.columns
+    }
+
+    pub const fn rows(self) -> u8 {
+        self.rows
+    }
+
+    pub const fn len(self) -> u16 {
         self.len
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.len == 0
     }
 
     pub const fn contains(self, x: u8, y: u8) -> bool {
@@ -50,6 +89,14 @@ impl ScreenGeometry {
         } else {
             None
         }
+    }
+}
+
+impl TryFrom<(u8, u8)> for ScreenGeometry {
+    type Error = GeometryError;
+
+    fn try_from(value: (u8, u8)) -> Result<Self, Self::Error> {
+        Self::new(value.0, value.1)
     }
 }
 

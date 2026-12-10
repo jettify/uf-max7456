@@ -12,6 +12,19 @@ pub enum ConfigField {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum GeometryError {
+    ZeroColumns,
+    ZeroRows,
+    TooLarge {
+        columns: u8,
+        rows: u8,
+        cells: u16,
+        max: u16,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum ConfigError {
     OutOfRange {
         field: ConfigField,
@@ -38,6 +51,35 @@ impl ConfigError {
         Self::Unsupported { field }
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum ScreenError {
+    OutOfBounds { position: u16, len: u16 },
+    InputTooLong { len: usize, max: u16 },
+    InvalidCoordinate { x: u8, y: u8, columns: u8, rows: u8 },
+}
+
+impl ScreenError {
+    pub const fn out_of_bounds(position: u16, len: u16) -> Self {
+        Self::OutOfBounds { position, len }
+    }
+
+    pub const fn input_too_long(len: usize, max: u16) -> Self {
+        Self::InputTooLong { len, max }
+    }
+
+    pub const fn invalid_coordinate(x: u8, y: u8, columns: u8, rows: u8) -> Self {
+        Self::InvalidCoordinate {
+            x,
+            y,
+            columns,
+            rows,
+        }
+    }
+}
+
+pub type ScreenResult<T> = Result<T, ScreenError>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]

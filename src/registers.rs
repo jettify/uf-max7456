@@ -60,3 +60,7 @@ pub const STAT_PAL: u8 = 0x01;
 pub const STAT_NTSC: u8 = 0x02;
 pub const STAT_LOS: u8 = 0x04;
 pub const STAT_NVR_BUSY: u8 = 0x20;
+
+pub(crate) fn sanitize_display_byte(value: u8) -> u8 {
+    if value == END_STRING { b' ' } else { value }
+}
