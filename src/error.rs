@@ -88,14 +88,18 @@ pub enum Error<SpiError> {
     NotFound { osdm: u8 },
     ResetTimeout,
     NvrBusyTimeout,
-    OutOfBounds { position: u16, len: u16 },
-    InputTooLong { len: usize, max: u16 },
-    InvalidCoordinate { x: u8, y: u8, columns: u8, rows: u8 },
     Config(ConfigError),
+    Screen(ScreenError),
 }
 
-impl<SpiError> From<SpiError> for Error<SpiError> {
-    fn from(value: SpiError) -> Self {
-        Self::Spi(value)
+impl<SpiError> From<ConfigError> for Error<SpiError> {
+    fn from(value: ConfigError) -> Self {
+        Self::Config(value)
+    }
+}
+
+impl<SpiError> From<ScreenError> for Error<SpiError> {
+    fn from(value: ScreenError) -> Self {
+        Self::Screen(value)
     }
 }
