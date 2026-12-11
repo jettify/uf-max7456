@@ -195,61 +195,53 @@ impl Config {
         self
     }
 
+    /// Validate the brightness, background gray, and display offsets.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        validate_brightness(self.black_level, self.white_level)?;
+        validate_background_gray(self.background_gray)?;
+        validate_offsets(self.h_offset, self.v_offset)
+    }
+
     pub fn with_gray_background(mut self, gray: u8) -> Result<Self, ConfigError> {
-        if gray > 7 {
-            return Err(ConfigError::out_of_range(
-                ConfigField::BackgroundGray,
-                0,
-                7,
-                gray as i16,
-            ));
-        }
+        validate_background_gray(gray)?;
         self.background_mode = BackgroundMode::Gray;
         self.background_gray = gray;
         Ok(self)
     }
 
     pub fn with_offsets(mut self, h_offset: i8, v_offset: i8) -> Result<Self, ConfigError> {
-        if !(-32..=31).contains(&h_offset) {
-            return Err(ConfigError::out_of_range(
-                ConfigField::HOffset,
-                -32,
-                31,
-                h_offset as i16,
-            ));
-        }
-        if !(-16..=15).contains(&v_offset) {
-            return Err(ConfigError::out_of_range(
-                ConfigField::VOffset,
-                -16,
-                15,
-                v_offset as i16,
-            ));
-        }
+        validate_offsets(h_offset, v_offset)?;
         self.h_offset = h_offset;
         self.v_offset = v_offset;
         Ok(self)
     }
 
     pub fn with_brightness(mut self, black: u8, white: u8) -> Result<Self, ConfigError> {
-        if black > 3 {
-            return Err(ConfigError::out_of_range(
-                ConfigField::BlackLevel,
-                0,
-                3,
-                black as i16,
-            ));
-        }
-        if white > 3 {
-            return Err(ConfigError::out_of_range(
-                ConfigField::WhiteLevel,
-                0,
-                3,
-                white as i16,
-            ));
-        }
+        validate_brightness(black, white)?;
         self.black_level = black;
         self.white_level = white;
         Ok(self)
+    }
+}
+
+fn validate_background_gray(gray: u8) -> Result<(), ConfigError> {
+    validate_range(ConfigField::BackgroundGray, i16::from(gray), 0, 7)
+}
+
+fn validate_offsets(h_offset: i8, v_offset: i8) -> Result<(), ConfigError> {
+    validate_range(ConfigField::HOffset, i16::from(h_offset), -32, 31)?;
+    validate_range(ConfigField::VOffset, i16::from(v_offset), -16, 15)
+}
+
+fn validate_brightness(black: u8, white: u8) -> Result<(), ConfigError> {
+    validate_range(ConfigField::BlackLevel, i16::from(black), 0, 3)?;
+    validate_range(ConfigField::WhiteLevel, i16::from(white), 0, 3)
+}
+
+fn validate_range(field: ConfigField, value: i16, min: i16, max: i16) -> Result<(), ConfigError> {
+    if (min..=max).contains(&value) {
+        Ok(())
+    } else {
+        Err(ConfigError::out_of_range(field, min, max, value))
     }
 }

@@ -281,6 +281,10 @@ where
     where
         DelayNs: AsyncDelayNs,
     {
+        if let Err(error) = config.validate() {
+            return Err(self.init_error(error.into()));
+        }
+
         if let Err(e) = self.write_end_string().await {
             return Err(self.init_error(e));
         }
@@ -329,8 +333,6 @@ where
         device_type: DeviceType,
         config: Config,
     ) -> Result<RuntimeState, Error<SPI::Error>> {
-        validate_config(config)?;
-
         let video_mode = resolve_video_mode_async(self, config.video_mode).await?;
         let state = runtime_state_from_config(device_type, config, video_mode)?;
         self.raw_write_register(registers::VM0, state.vm0).await?;
@@ -342,7 +344,7 @@ where
         self.raw_write_register(registers::VM1, state.vm1).await?;
         self.raw_write_register(registers::DMM, state.dmm).await?;
 
-        let rb = brightness_register(config.black_level, config.white_level)?;
+        let rb = brightness_register(config.black_level, config.white_level);
         for register in registers::RB0..=registers::RB15 {
             self.raw_write_register(register, rb).await?;
         }
@@ -540,6 +542,10 @@ where
     where
         DelayNs: BlockingDelayNs,
     {
+        if let Err(error) = config.validate() {
+            return Err(self.init_error(error.into()));
+        }
+
         if let Err(e) = self.write_end_string() {
             return Err(self.init_error(e));
         }
@@ -585,8 +591,6 @@ where
         device_type: DeviceType,
         config: Config,
     ) -> Result<RuntimeState, Error<SPI::Error>> {
-        validate_config(config)?;
-
         let video_mode = resolve_video_mode_blocking(self, config.video_mode)?;
         let state = runtime_state_from_config(device_type, config, video_mode)?;
         self.raw_write_register(registers::VM0, state.vm0)?;
@@ -596,7 +600,7 @@ where
         self.raw_write_register(registers::VM1, state.vm1)?;
         self.raw_write_register(registers::DMM, state.dmm)?;
 
-        let rb = brightness_register(config.black_level, config.white_level)?;
+        let rb = brightness_register(config.black_level, config.white_level);
         for register in registers::RB0..=registers::RB15 {
             self.raw_write_register(register, rb)?;
         }
@@ -704,50 +708,6 @@ where
     }
 }
 
-fn validate_config(config: Config) -> Result<(), ConfigError> {
-    if config.black_level > 3 {
-        return Err(ConfigError::out_of_range(
-            ConfigField::BlackLevel,
-            0,
-            3,
-            config.black_level as i16,
-        ));
-    }
-    if config.white_level > 3 {
-        return Err(ConfigError::out_of_range(
-            ConfigField::WhiteLevel,
-            0,
-            3,
-            config.white_level as i16,
-        ));
-    }
-    if config.background_gray > 7 {
-        return Err(ConfigError::out_of_range(
-            ConfigField::BackgroundGray,
-            0,
-            7,
-            config.background_gray as i16,
-        ));
-    }
-    if !(-32..=31).contains(&config.h_offset) {
-        return Err(ConfigError::out_of_range(
-            ConfigField::HOffset,
-            -32,
-            31,
-            config.h_offset as i16,
-        ));
-    }
-    if !(-16..=15).contains(&config.v_offset) {
-        return Err(ConfigError::out_of_range(
-            ConfigField::VOffset,
-            -16,
-            15,
-            config.v_offset as i16,
-        ));
-    }
-    Ok(())
-}
-
 fn vm0_value(config: Config, video_mode: VideoMode) -> u8 {
     let mut vm0 = match config.sync_source {
         SyncSource::Auto => 0,
@@ -842,16 +802,8 @@ fn check_display_range(
     Ok(())
 }
 
-fn brightness_register(black: u8, white: u8) -> Result<u8, ConfigError> {
-    if black > 3 || white > 3 {
-        let (field, got) = if black > 3 {
-            (ConfigField::BlackLevel, black as i16)
-        } else {
-            (ConfigField::WhiteLevel, white as i16)
-        };
-        return Err(ConfigError::out_of_range(field, 0, 3, got));
-    }
-    Ok((black << 2) | (3 - white))
+fn brightness_register(black: u8, white: u8) -> u8 {
+    (black << 2) | (3 - white)
 }
 
 fn hos_from_offset(offset: i8) -> u8 {
@@ -930,6 +882,7 @@ mod test {
     use super::*;
     use embedded_hal::delay::DelayNs as BlockingDelayNs;
     use embedded_hal_async::delay::DelayNs as AsyncDelayNs;
+    use embedded_hal_mock::eh1::delay::CheckedDelay;
     use embedded_hal_mock::eh1::spi::Mock as SpiMock;
     use embedded_hal_mock::eh1::spi::Transaction as SpiTransaction;
     use std::vec;
@@ -965,6 +918,51 @@ mod test {
         let driver = Max7456Async::new(spi);
         let mut spi = driver.release();
         spi.done();
+    }
+
+    #[test]
+    fn test_invalid_config_blocking_returns_driver_without_io() {
+        let config = Config {
+            white_level: 4,
+            ..test_config()
+        };
+        let driver = Max7456Blocking::new(SpiMock::new(&[]));
+        let mut delay = CheckedDelay::new(&[]);
+
+        let (driver, error) = driver.init(&mut delay, config).unwrap_err().into_parts();
+        assert_eq!(
+            error,
+            Error::Config(ConfigError::out_of_range(ConfigField::WhiteLevel, 0, 3, 4))
+        );
+        driver.release().done();
+        delay.done();
+    }
+
+    #[futures_test::test]
+    async fn test_invalid_config_async_returns_driver_without_io() {
+        let config = Config {
+            h_offset: -33,
+            ..test_config()
+        };
+        let driver = Max7456Async::new(SpiMock::new(&[]));
+        let mut delay = CheckedDelay::new(&[]);
+
+        let (driver, error) = driver
+            .init(&mut delay, config)
+            .await
+            .unwrap_err()
+            .into_parts();
+        assert_eq!(
+            error,
+            Error::Config(ConfigError::out_of_range(
+                ConfigField::HOffset,
+                -32,
+                31,
+                -33
+            ))
+        );
+        driver.release().done();
+        delay.done();
     }
 
     #[test]
@@ -1430,7 +1428,7 @@ mod test {
         push_write(&mut expectations, registers::DMM, dmm_value(config));
 
         for register in registers::RB0..=registers::RB15 {
-            let rb = brightness_register(config.black_level, config.white_level).unwrap();
+            let rb = brightness_register(config.black_level, config.white_level);
             push_write(&mut expectations, register, rb);
         }
 

@@ -33,7 +33,7 @@ lto = 'fat'
 opt-level = 's'
 
 [features]
-defmt = ["dep:defmt"]
+defmt = ["dep:defmt", "uf-max7456/defmt"]
 defmt-rtt = ["dep:defmt-rtt"]
 panic-probe = ["dep:panic-probe"]
 default = ["debug"]
