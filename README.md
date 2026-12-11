@@ -34,7 +34,7 @@ uf-max7456 = { version = "0.1", features = ["defmt"] }
 ## Usage
 
 ```rust
-use uf_max7456::{Config, Configured, FlushState, Max7456Async};
+use uf_max7456::{Config, Configured, Max7456Async};
 
 async fn init_osd<SPI, DELAY>(
     spi: SPI,
@@ -44,19 +44,14 @@ where
     SPI: embedded_hal_async::spi::SpiDevice,
     DELAY: embedded_hal_async::delay::DelayNs,
 {
+    let config = Config::auto().with_brightness(0, 2)?;
     let osd = Max7456Async::new(spi);
-    let mut osd = osd.init(delay, Config::auto()).await.map_err(|e| e.error)?;
+    let mut osd = osd.init(delay, config).await.map_err(|e| e.error)?;
     let mut screen = osd.screen();
 
-    screen.write_bytes(0, 0, b"uf-max7456").unwrap();
-    screen
-        .write_byte(screen.geometry().columns() - 1, 0, b'!')
-        .unwrap();
-
-    while matches!(
-        osd.flush_next(&mut screen).await?,
-        FlushState::Partial
-    ) {}
+    screen.write_bytes(0, 0, b"uf-max7456")?;
+    screen.write_byte(screen.geometry().columns() - 1, 0, b'!')?;
+    osd.flush(&mut screen).await?;
 
     Ok(osd)
 }

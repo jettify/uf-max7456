@@ -149,17 +149,7 @@ impl<SPI> Max7456Async<SPI, Configured> {
     }
 
     pub fn position(&self, x: u8, y: u8) -> Result<DisplayPosition, ScreenError> {
-        self.geometry()
-            .index(x, y)
-            .map(DisplayPosition::from_index)
-            .ok_or_else(|| {
-                ScreenError::invalid_coordinate(
-                    x,
-                    y,
-                    self.geometry().columns(),
-                    self.geometry().rows(),
-                )
-            })
+        display_position(self.geometry(), x, y)
     }
 
     pub fn screen(&self) -> Screen {
@@ -202,17 +192,7 @@ impl<SPI> Max7456Blocking<SPI, Configured> {
     }
 
     pub fn position(&self, x: u8, y: u8) -> Result<DisplayPosition, ScreenError> {
-        self.geometry()
-            .index(x, y)
-            .map(DisplayPosition::from_index)
-            .ok_or_else(|| {
-                ScreenError::invalid_coordinate(
-                    x,
-                    y,
-                    self.geometry().columns(),
-                    self.geometry().rows(),
-                )
-            })
+        display_position(self.geometry(), x, y)
     }
 
     pub fn screen(&self) -> Screen {
@@ -231,37 +211,37 @@ where
         }
     }
 
-    fn init_spi_error(self, error: SPI::Error) -> InitError<Self, SPI::Error> {
-        self.init_error(Error::Spi(error))
-    }
-
-    pub async fn raw_write_register(&mut self, register: u8, value: u8) -> Result<(), SPI::Error> {
+    pub async fn raw_write_register(
+        &mut self,
+        register: u8,
+        value: u8,
+    ) -> Result<(), Error<SPI::Error>> {
         let tx = [register, value];
         let mut ops = [AsyncOperation::Write(&tx)];
-        self.bus.transaction(&mut ops).await
+        self.bus.transaction(&mut ops).await.map_err(Error::Spi)
     }
 
-    pub async fn raw_read_register(&mut self, register: u8) -> Result<u8, SPI::Error> {
+    pub async fn raw_read_register(&mut self, register: u8) -> Result<u8, Error<SPI::Error>> {
         let mut value = [0_u8];
         let address = [register | registers::READ];
         let mut ops = [
             AsyncOperation::Write(&address),
             AsyncOperation::Read(&mut value),
         ];
-        self.bus.transaction(&mut ops).await?;
+        self.bus.transaction(&mut ops).await.map_err(Error::Spi)?;
         Ok(value[0])
     }
 
-    pub async fn read_status(&mut self) -> Result<Status, SPI::Error> {
+    pub async fn read_status(&mut self) -> Result<Status, Error<SPI::Error>> {
         self.raw_read_register(registers::STAT)
             .await
             .map(Status::from_raw)
     }
 
-    async fn write_end_string(&mut self) -> Result<(), SPI::Error> {
+    async fn write_end_string(&mut self) -> Result<(), Error<SPI::Error>> {
         let tx = [registers::END_STRING];
         let mut ops = [AsyncOperation::Write(&tx)];
-        self.bus.transaction(&mut ops).await
+        self.bus.transaction(&mut ops).await.map_err(Error::Spi)
     }
 
     async fn detect_device_type(&mut self) -> Result<DeviceType, Error<SPI::Error>> {
@@ -302,12 +282,12 @@ where
         DelayNs: AsyncDelayNs,
     {
         if let Err(e) = self.write_end_string().await {
-            return Err(self.init_spi_error(e));
+            return Err(self.init_error(e));
         }
 
         let osdm = match self.raw_read_register(registers::OSDM).await {
             Ok(v) => v,
-            Err(e) => return Err(self.init_spi_error(e)),
+            Err(e) => return Err(self.init_error(e)),
         };
         if osdm != registers::OSDM_DEFAULT {
             return Err(self.init_error(Error::NotFound { osdm }));
@@ -322,13 +302,13 @@ where
             .raw_write_register(registers::VM0, registers::VM0_RESET)
             .await
         {
-            return Err(self.init_spi_error(e));
+            return Err(self.init_error(e));
         }
         delay.delay_us(config.reset_settle_delay_us).await;
         for _ in 0..config.reset_poll_max_tries {
             let vm0 = match self.raw_read_register(registers::VM0).await {
                 Ok(v) => v,
-                Err(e) => return Err(self.init_spi_error(e)),
+                Err(e) => return Err(self.init_error(e)),
             };
             if (vm0 & registers::VM0_RESET) == 0 {
                 let state = match self.apply_config(device_type, config).await {
@@ -426,7 +406,7 @@ where
         values: &[u8],
     ) -> Result<(), Error<SPI::Error>> {
         let len = display_slice_len(values)?;
-        self.check_display_range(position.index(), len)?;
+        check_display_range(self.geometry(), position.index(), len)?;
         if values.is_empty() {
             return Ok(());
         }
@@ -446,7 +426,7 @@ where
     }
 
     pub async fn write_char(&mut self, x: u8, y: u8, value: u8) -> Result<(), Error<SPI::Error>> {
-        let position = self.display_position(x, y)?;
+        let position = self.position(x, y)?;
         self.write_display_byte(position, value).await
     }
 
@@ -467,14 +447,14 @@ where
         self.write_display_run_at(position, &spaces).await
     }
 
-    async fn set_display_address(&mut self, position: u16) -> Result<(), SPI::Error> {
+    async fn set_display_address(&mut self, position: u16) -> Result<(), Error<SPI::Error>> {
         self.raw_write_register(registers::DMAH, (position >> 8) as u8)
             .await?;
         self.raw_write_register(registers::DMAL, position as u8)
             .await
     }
 
-    async fn write_dmm_mode(&mut self, value: u8) -> Result<(), SPI::Error> {
+    async fn write_dmm_mode(&mut self, value: u8) -> Result<(), Error<SPI::Error>> {
         self.raw_write_register(registers::DMM, value).await
     }
 
@@ -482,14 +462,6 @@ where
         let dmm = self.state.runtime.dmm;
         self.write_dmm_mode(dmm).await?;
         Ok(())
-    }
-
-    fn display_position(&self, x: u8, y: u8) -> Result<DisplayPosition, Error<SPI::Error>> {
-        display_position(self.state.runtime.geometry, x, y)
-    }
-
-    fn check_display_range(&self, position: u16, len: u16) -> Result<(), Error<SPI::Error>> {
-        check_display_range(self.state.runtime.geometry, position, len)
     }
 }
 
@@ -504,36 +476,32 @@ where
         }
     }
 
-    fn init_spi_error(self, error: SPI::Error) -> InitError<Self, SPI::Error> {
-        self.init_error(Error::Spi(error))
-    }
-
-    pub fn raw_write_register(&mut self, register: u8, value: u8) -> Result<(), SPI::Error> {
+    pub fn raw_write_register(&mut self, register: u8, value: u8) -> Result<(), Error<SPI::Error>> {
         let tx = [register, value];
         let mut ops = [BlockingOperation::Write(&tx)];
-        self.bus.transaction(&mut ops)
+        self.bus.transaction(&mut ops).map_err(Error::Spi)
     }
 
-    pub fn raw_read_register(&mut self, register: u8) -> Result<u8, SPI::Error> {
+    pub fn raw_read_register(&mut self, register: u8) -> Result<u8, Error<SPI::Error>> {
         let mut value = [0_u8];
         let address = [register | registers::READ];
         let mut ops = [
             BlockingOperation::Write(&address),
             BlockingOperation::Read(&mut value),
         ];
-        self.bus.transaction(&mut ops)?;
+        self.bus.transaction(&mut ops).map_err(Error::Spi)?;
         Ok(value[0])
     }
 
-    pub fn read_status(&mut self) -> Result<Status, SPI::Error> {
+    pub fn read_status(&mut self) -> Result<Status, Error<SPI::Error>> {
         self.raw_read_register(registers::STAT)
             .map(Status::from_raw)
     }
 
-    fn write_end_string(&mut self) -> Result<(), SPI::Error> {
+    fn write_end_string(&mut self) -> Result<(), Error<SPI::Error>> {
         let tx = [registers::END_STRING];
         let mut ops = [BlockingOperation::Write(&tx)];
-        self.bus.transaction(&mut ops)
+        self.bus.transaction(&mut ops).map_err(Error::Spi)
     }
 
     fn detect_device_type(&mut self) -> Result<DeviceType, Error<SPI::Error>> {
@@ -573,12 +541,12 @@ where
         DelayNs: BlockingDelayNs,
     {
         if let Err(e) = self.write_end_string() {
-            return Err(self.init_spi_error(e));
+            return Err(self.init_error(e));
         }
 
         let osdm = match self.raw_read_register(registers::OSDM) {
             Ok(v) => v,
-            Err(e) => return Err(self.init_spi_error(e)),
+            Err(e) => return Err(self.init_error(e)),
         };
         if osdm != registers::OSDM_DEFAULT {
             return Err(self.init_error(Error::NotFound { osdm }));
@@ -590,13 +558,13 @@ where
         };
 
         if let Err(e) = self.raw_write_register(registers::VM0, registers::VM0_RESET) {
-            return Err(self.init_spi_error(e));
+            return Err(self.init_error(e));
         }
         delay.delay_us(config.reset_settle_delay_us);
         for _ in 0..config.reset_poll_max_tries {
             let vm0 = match self.raw_read_register(registers::VM0) {
                 Ok(v) => v,
-                Err(e) => return Err(self.init_spi_error(e)),
+                Err(e) => return Err(self.init_error(e)),
             };
             if (vm0 & registers::VM0_RESET) == 0 {
                 let state = match self.apply_config(device_type, config) {
@@ -686,7 +654,7 @@ where
         values: &[u8],
     ) -> Result<(), Error<SPI::Error>> {
         let len = display_slice_len(values)?;
-        self.check_display_range(position.index(), len)?;
+        check_display_range(self.geometry(), position.index(), len)?;
         if values.is_empty() {
             return Ok(());
         }
@@ -704,7 +672,7 @@ where
     }
 
     pub fn write_char(&mut self, x: u8, y: u8, value: u8) -> Result<(), Error<SPI::Error>> {
-        let position = self.display_position(x, y)?;
+        let position = self.position(x, y)?;
         self.write_display_byte(position, value)
     }
 
@@ -720,12 +688,12 @@ where
         self.write_display_run_at(position, &spaces)
     }
 
-    fn set_display_address(&mut self, position: u16) -> Result<(), SPI::Error> {
+    fn set_display_address(&mut self, position: u16) -> Result<(), Error<SPI::Error>> {
         self.raw_write_register(registers::DMAH, (position >> 8) as u8)?;
         self.raw_write_register(registers::DMAL, position as u8)
     }
 
-    fn write_dmm_mode(&mut self, value: u8) -> Result<(), SPI::Error> {
+    fn write_dmm_mode(&mut self, value: u8) -> Result<(), Error<SPI::Error>> {
         self.raw_write_register(registers::DMM, value)
     }
 
@@ -734,56 +702,48 @@ where
         self.write_dmm_mode(dmm)?;
         Ok(())
     }
-
-    fn display_position(&self, x: u8, y: u8) -> Result<DisplayPosition, Error<SPI::Error>> {
-        display_position(self.state.runtime.geometry, x, y)
-    }
-
-    fn check_display_range(&self, position: u16, len: u16) -> Result<(), Error<SPI::Error>> {
-        check_display_range(self.state.runtime.geometry, position, len)
-    }
 }
 
-fn validate_config<SpiError>(config: Config) -> Result<(), Error<SpiError>> {
+fn validate_config(config: Config) -> Result<(), ConfigError> {
     if config.black_level > 3 {
-        return Err(Error::Config(ConfigError::out_of_range(
+        return Err(ConfigError::out_of_range(
             ConfigField::BlackLevel,
             0,
             3,
             config.black_level as i16,
-        )));
+        ));
     }
     if config.white_level > 3 {
-        return Err(Error::Config(ConfigError::out_of_range(
+        return Err(ConfigError::out_of_range(
             ConfigField::WhiteLevel,
             0,
             3,
             config.white_level as i16,
-        )));
+        ));
     }
     if config.background_gray > 7 {
-        return Err(Error::Config(ConfigError::out_of_range(
+        return Err(ConfigError::out_of_range(
             ConfigField::BackgroundGray,
             0,
             7,
             config.background_gray as i16,
-        )));
+        ));
     }
     if !(-32..=31).contains(&config.h_offset) {
-        return Err(Error::Config(ConfigError::out_of_range(
+        return Err(ConfigError::out_of_range(
             ConfigField::HOffset,
             -32,
             31,
             config.h_offset as i16,
-        )));
+        ));
     }
     if !(-16..=15).contains(&config.v_offset) {
-        return Err(Error::Config(ConfigError::out_of_range(
+        return Err(ConfigError::out_of_range(
             ConfigField::VOffset,
             -16,
             15,
             config.v_offset as i16,
-        )));
+        ));
     }
     Ok(())
 }
@@ -820,16 +780,14 @@ fn dmm_value(config: Config) -> u8 {
     }
 }
 
-fn runtime_state_from_config<SpiError>(
+fn runtime_state_from_config(
     device_type: DeviceType,
     config: Config,
     video_mode: VideoMode,
-) -> Result<RuntimeState, Error<SpiError>> {
+) -> Result<RuntimeState, ConfigError> {
     let geometry = video_mode
         .geometry()
-        .ok_or(Error::Config(ConfigError::unsupported(
-            ConfigField::VideoMode,
-        )))?;
+        .ok_or(ConfigError::unsupported(ConfigField::VideoMode))?;
     Ok(RuntimeState {
         device_type,
         video_mode,
@@ -848,62 +806,50 @@ fn toggled_dmm(dmm: u8, invert: bool) -> u8 {
     }
 }
 
-pub(crate) fn row_end(geometry: ScreenGeometry, y: u8) -> u16 {
+fn row_end(geometry: ScreenGeometry, y: u8) -> u16 {
     (y as u16 + 1) * geometry.columns() as u16
 }
 
-pub(crate) fn write_text_position<SpiError>(
+fn write_text_position(
     geometry: ScreenGeometry,
     x: u8,
     y: u8,
     values: &[u8],
-) -> Result<DisplayPosition, Error<SpiError>> {
+) -> Result<DisplayPosition, ScreenError> {
     let position = display_position(geometry, x, y)?;
     let len = display_slice_len(values)?;
     let row_end = row_end(geometry, y);
     let Some(end) = position.index().checked_add(len) else {
-        return Err(Error::OutOfBounds {
-            position: position.index(),
-            len: row_end,
-        });
+        return Err(ScreenError::out_of_bounds(position.index(), row_end));
     };
     if end > row_end {
-        return Err(Error::OutOfBounds {
-            position: position.index(),
-            len: row_end,
-        });
+        return Err(ScreenError::out_of_bounds(position.index(), row_end));
     }
     Ok(position)
 }
 
-pub(crate) fn check_display_range<SpiError>(
+fn check_display_range(
     geometry: ScreenGeometry,
     position: u16,
     len: u16,
-) -> Result<(), Error<SpiError>> {
+) -> Result<(), ScreenError> {
     let Some(end) = position.checked_add(len) else {
-        return Err(Error::OutOfBounds {
-            position,
-            len: geometry.len(),
-        });
+        return Err(ScreenError::out_of_bounds(position, geometry.len()));
     };
     if end > geometry.len() {
-        return Err(Error::OutOfBounds {
-            position,
-            len: geometry.len(),
-        });
+        return Err(ScreenError::out_of_bounds(position, geometry.len()));
     }
     Ok(())
 }
 
-fn brightness_register<SpiError>(black: u8, white: u8) -> Result<u8, Error<SpiError>> {
+fn brightness_register(black: u8, white: u8) -> Result<u8, ConfigError> {
     if black > 3 || white > 3 {
         let (field, got) = if black > 3 {
             (ConfigField::BlackLevel, black as i16)
         } else {
             (ConfigField::WhiteLevel, white as i16)
         };
-        return Err(Error::Config(ConfigError::out_of_range(field, 0, 3, got)));
+        return Err(ConfigError::out_of_range(field, 0, 3, got));
     }
     Ok((black << 2) | (3 - white))
 }
@@ -916,27 +862,19 @@ fn vos_from_offset(offset: i8) -> u8 {
     (16 - offset as i16) as u8
 }
 
-fn display_slice_len<SpiError>(values: &[u8]) -> Result<u16, Error<SpiError>> {
-    u16::try_from(values.len()).map_err(|_err| Error::InputTooLong {
-        len: values.len(),
-        max: u16::MAX,
-    })
+fn display_slice_len(values: &[u8]) -> Result<u16, ScreenError> {
+    u16::try_from(values.len()).map_err(|_err| ScreenError::input_too_long(values.len(), u16::MAX))
 }
 
-pub(crate) fn display_position<SpiError>(
+fn display_position(
     geometry: ScreenGeometry,
     x: u8,
     y: u8,
-) -> Result<DisplayPosition, Error<SpiError>> {
-    match geometry.index(x, y) {
-        Some(index) => Ok(DisplayPosition { index }),
-        None => Err(Error::InvalidCoordinate {
-            x,
-            y,
-            columns: geometry.columns(),
-            rows: geometry.rows(),
-        }),
-    }
+) -> Result<DisplayPosition, ScreenError> {
+    geometry
+        .index(x, y)
+        .map(DisplayPosition::from_index)
+        .ok_or_else(|| ScreenError::invalid_coordinate(x, y, geometry.columns(), geometry.rows()))
 }
 
 fn detect_video_mode_from_stat(stat: u8) -> VideoMode {
@@ -1031,29 +969,35 @@ mod test {
 
     #[test]
     fn test_init_at7456e_blocking() {
-        let expectations = init_success_expectations(registers::CMAL_CA8_BIT);
+        let mut expectations = init_success_expectations(registers::CMAL_CA8_BIT);
+        push_read(&mut expectations, registers::STAT, registers::STAT_NVR_BUSY);
         let spi = SpiMock::new(&expectations);
         let driver = Max7456Blocking::new(spi);
         let mut delay = NoopDelay;
-        let driver = driver.init(&mut delay, test_config()).unwrap();
+        let mut driver = driver.init(&mut delay, test_config()).unwrap();
         let state = driver.state();
         assert_eq!(state.device_type, DeviceType::At7456e);
         assert_eq!(state.video_mode, VideoMode::Pal);
         assert_eq!(state.geometry, VideoMode::Pal.geometry().unwrap());
+        let status: Result<Status, Error<_>> = driver.read_status();
+        assert!(status.unwrap().nvr_busy());
         let mut spi = driver.release();
         spi.done();
     }
 
     #[futures_test::test]
     async fn test_init_at7456e_async() {
-        let expectations = init_success_expectations(registers::CMAL_CA8_BIT);
+        let mut expectations = init_success_expectations(registers::CMAL_CA8_BIT);
+        push_read(&mut expectations, registers::STAT, registers::STAT_NVR_BUSY);
         let spi = SpiMock::new(&expectations);
         let driver = Max7456Async::new(spi);
         let mut delay = AsyncNoopDelay;
-        let driver = driver.init(&mut delay, test_config()).await.unwrap();
+        let mut driver = driver.init(&mut delay, test_config()).await.unwrap();
         let state = driver.state();
         assert_eq!(state.device_type, DeviceType::At7456e);
         assert_eq!(state.geometry.len(), 480);
+        let status: Result<Status, Error<_>> = driver.read_status().await;
+        assert!(status.unwrap().nvr_busy());
         let mut spi = driver.release();
         spi.done();
     }
@@ -1221,15 +1165,22 @@ mod test {
         let mut delay = NoopDelay;
         let mut driver = driver.init(&mut delay, test_config()).unwrap();
         let err = driver.write_char(30, 0, b'A').err().unwrap();
-        assert!(matches!(
+        assert_eq!(
             err,
-            Error::InvalidCoordinate {
-                x: 30,
-                y: 0,
-                columns: 30,
-                rows: 16
-            }
-        ));
+            Error::Screen(ScreenError::invalid_coordinate(30, 0, 30, 16))
+        );
+        assert_eq!(
+            driver.write_text(29, 0, b"AB"),
+            Err(Error::Screen(ScreenError::out_of_bounds(29, 30)))
+        );
+        let oversized = vec![b'A'; usize::from(u16::MAX) + 1];
+        assert_eq!(
+            driver.write_text(0, 0, &oversized),
+            Err(Error::Screen(ScreenError::input_too_long(
+                oversized.len(),
+                u16::MAX
+            )))
+        );
         let mut spi = driver.release();
         spi.done();
     }
@@ -1479,7 +1430,7 @@ mod test {
         push_write(&mut expectations, registers::DMM, dmm_value(config));
 
         for register in registers::RB0..=registers::RB15 {
-            let rb = brightness_register::<()>(config.black_level, config.white_level).unwrap();
+            let rb = brightness_register(config.black_level, config.white_level).unwrap();
             push_write(&mut expectations, register, rb);
         }
 
