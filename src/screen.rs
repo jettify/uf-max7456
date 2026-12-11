@@ -14,7 +14,7 @@ const UNSYNCED: u8 = END_STRING;
 pub enum FlushState {
     /// The screen was already synchronized.
     NoChange,
-    /// A run was written and more dirty cells remain.
+    /// Dirty cells remain.
     Partial,
     /// A run was written and the screen is now synchronized.
     Complete,
