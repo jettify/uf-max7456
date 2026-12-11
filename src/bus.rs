@@ -19,6 +19,7 @@ use crate::registers::sanitize_display_byte;
 use crate::screen::{FlushState, Screen};
 
 const NVR_BUSY_POLL_TRIES: u16 = 32;
+const DISPLAY_BATCH_CELLS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -92,6 +93,7 @@ pub struct Uninitialized;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Configured {
     runtime: RuntimeState,
+    batch_display_writes: bool,
 }
 
 #[derive(Debug)]
@@ -118,6 +120,7 @@ impl<Driver, SpiError> InitError<Driver, SpiError> {
 pub struct Max7456Async<SPI, State = Uninitialized> {
     pub(crate) bus: SPI,
     state: State,
+    pending_dmm_restore: Option<u8>,
 }
 
 impl<SPI> Max7456Async<SPI, Uninitialized> {
@@ -125,6 +128,7 @@ impl<SPI> Max7456Async<SPI, Uninitialized> {
         Self {
             bus,
             state: Uninitialized,
+            pending_dmm_restore: None,
         }
     }
 }
@@ -152,6 +156,19 @@ impl<SPI> Max7456Async<SPI, Configured> {
         display_position(self.geometry(), x, y)
     }
 
+    /// Opt in to streaming display payloads of up to 64 cells per SPI transaction.
+    ///
+    /// Disabled by default pending hardware verification. Confirm support on your OSD
+    /// before enabling this mode.
+    pub fn set_display_write_batching(&mut self, enabled: bool) {
+        self.state.batch_display_writes = enabled;
+    }
+
+    /// Return whether batched display writes are enabled.
+    pub fn display_write_batching(&self) -> bool {
+        self.state.batch_display_writes
+    }
+
     pub fn screen(&self) -> Screen {
         Screen::new(self.geometry())
     }
@@ -161,6 +178,7 @@ impl<SPI> Max7456Async<SPI, Configured> {
 pub struct Max7456Blocking<SPI, State = Uninitialized> {
     pub(crate) bus: SPI,
     state: State,
+    pending_dmm_restore: Option<u8>,
 }
 
 impl<SPI> Max7456Blocking<SPI, Uninitialized> {
@@ -168,6 +186,7 @@ impl<SPI> Max7456Blocking<SPI, Uninitialized> {
         Self {
             bus,
             state: Uninitialized,
+            pending_dmm_restore: None,
         }
     }
 }
@@ -195,6 +214,19 @@ impl<SPI> Max7456Blocking<SPI, Configured> {
         display_position(self.geometry(), x, y)
     }
 
+    /// Opt in to streaming display payloads of up to 64 cells per SPI transaction.
+    ///
+    /// Disabled by default pending hardware verification. Confirm support on your OSD
+    /// before enabling this mode.
+    pub fn set_display_write_batching(&mut self, enabled: bool) {
+        self.state.batch_display_writes = enabled;
+    }
+
+    /// Return whether batched display writes are enabled.
+    pub fn display_write_batching(&self) -> bool {
+        self.state.batch_display_writes
+    }
+
     pub fn screen(&self) -> Screen {
         Screen::new(self.geometry())
     }
@@ -216,12 +248,12 @@ where
         register: u8,
         value: u8,
     ) -> Result<(), Error<SPI::Error>> {
-        let tx = [register, value];
-        let mut ops = [AsyncOperation::Write(&tx)];
-        self.bus.transaction(&mut ops).await.map_err(Error::Spi)
+        self.recover_display_write().await?;
+        self.write_bytes(&[register, value]).await
     }
 
     pub async fn raw_read_register(&mut self, register: u8) -> Result<u8, Error<SPI::Error>> {
+        self.recover_display_write().await?;
         let mut value = [0_u8];
         let address = [register | registers::READ];
         let mut ops = [
@@ -239,9 +271,21 @@ where
     }
 
     async fn write_end_string(&mut self) -> Result<(), Error<SPI::Error>> {
-        let tx = [registers::END_STRING];
-        let mut ops = [AsyncOperation::Write(&tx)];
+        self.write_bytes(&[registers::END_STRING]).await
+    }
+
+    async fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), Error<SPI::Error>> {
+        let mut ops = [AsyncOperation::Write(bytes)];
         self.bus.transaction(&mut ops).await.map_err(Error::Spi)
+    }
+
+    async fn recover_display_write(&mut self) -> Result<(), Error<SPI::Error>> {
+        if let Some(dmm) = self.pending_dmm_restore {
+            self.write_end_string().await?;
+            self.write_bytes(&[registers::DMM, dmm]).await?;
+            self.pending_dmm_restore = None;
+        }
+        Ok(())
     }
 
     async fn detect_device_type(&mut self) -> Result<DeviceType, Error<SPI::Error>> {
@@ -321,7 +365,11 @@ where
                 };
                 return Ok(Max7456Async {
                     bus: self.bus,
-                    state: Configured { runtime: state },
+                    state: Configured {
+                        runtime: state,
+                        batch_display_writes: false,
+                    },
+                    pending_dmm_restore: None,
                 });
             }
         }
@@ -376,8 +424,11 @@ where
         &mut self,
         screen: &mut Screen,
     ) -> Result<FlushState, Error<SPI::Error>> {
-        let (state, _) = self.flush_run(screen, usize::MAX).await?;
-        Ok(state)
+        let Some((_, values)) = screen.dirty_run(self.geometry()) else {
+            return Ok(FlushState::NoChange);
+        };
+        let cells = values.len();
+        self.flush_chunk(screen, cells).await
     }
 
     /// Write up to `max_cells` dirty cells, including across multiple runs.
@@ -410,7 +461,12 @@ where
         if max_cells == 0 {
             return Ok((FlushState::Partial, 0));
         }
-        let written = values.len().min(max_cells);
+        let limit = if self.state.batch_display_writes {
+            max_cells.min(DISPLAY_BATCH_CELLS)
+        } else {
+            max_cells
+        };
+        let written = values.len().min(limit);
         let (values, _) = values.split_at(written);
         self.write_display_run_at(DisplayPosition::from_index(start as u16), values)
             .await?;
@@ -428,10 +484,10 @@ where
         position: DisplayPosition,
         value: u8,
     ) -> Result<(), Error<SPI::Error>> {
+        self.recover_display_write().await?;
         self.set_display_address(position.index()).await?;
-        self.raw_write_register(registers::DMDI, sanitize_display_byte(value))
-            .await?;
-        Ok(())
+        self.write_bytes(&[registers::DMDI, sanitize_display_byte(value)])
+            .await
     }
 
     pub async fn write_display_run_at(
@@ -444,18 +500,44 @@ where
         if values.is_empty() {
             return Ok(());
         }
+        if self.state.batch_display_writes {
+            for (index, values) in values.chunks(DISPLAY_BATCH_CELLS).enumerate() {
+                let address = position.index() + (index * DISPLAY_BATCH_CELLS) as u16;
+                self.write_display_batch(DisplayPosition::from_index(address), values)
+                    .await?;
+            }
+            return Ok(());
+        }
         if let [value] = values {
             return self.write_display_byte(position, *value).await;
         }
 
-        self.write_dmm_mode(self.state.runtime.dmm | registers::DMM_AUTO_INCREMENT)
-            .await?;
+        self.recover_display_write().await?;
+        self.enable_display_auto_increment().await?;
         self.set_display_address(position.index()).await?;
         for value in values {
-            self.raw_write_register(registers::DMDI, sanitize_display_byte(*value))
+            self.write_bytes(&[registers::DMDI, sanitize_display_byte(*value)])
                 .await?;
         }
         self.write_end_string().await?;
+        self.restore_dmm().await
+    }
+
+    async fn write_display_batch(
+        &mut self,
+        position: DisplayPosition,
+        values: &[u8],
+    ) -> Result<(), Error<SPI::Error>> {
+        if let [value] = values {
+            return self.write_display_byte(position, *value).await;
+        }
+
+        let mut buffer = [registers::END_STRING; DISPLAY_BATCH_CELLS + 1];
+        let payload = display_batch_payload(&mut buffer, values);
+        self.recover_display_write().await?;
+        self.set_display_address(position.index()).await?;
+        self.enable_display_auto_increment().await?;
+        self.write_bytes(payload).await?;
         self.restore_dmm().await
     }
 
@@ -482,19 +564,23 @@ where
     }
 
     async fn set_display_address(&mut self, position: u16) -> Result<(), Error<SPI::Error>> {
-        self.raw_write_register(registers::DMAH, (position >> 8) as u8)
-            .await?;
-        self.raw_write_register(registers::DMAL, position as u8)
+        let [high, low] = position.to_be_bytes();
+        self.write_bytes(&[registers::DMAH, high]).await?;
+        self.write_bytes(&[registers::DMAL, low]).await
+    }
+
+    async fn enable_display_auto_increment(&mut self) -> Result<(), Error<SPI::Error>> {
+        let dmm = self.state.runtime.dmm;
+        // Record the restore before I/O so a failed write or dropped future can recover.
+        self.pending_dmm_restore = Some(dmm);
+        self.write_bytes(&[registers::DMM, dmm | registers::DMM_AUTO_INCREMENT])
             .await
     }
 
-    async fn write_dmm_mode(&mut self, value: u8) -> Result<(), Error<SPI::Error>> {
-        self.raw_write_register(registers::DMM, value).await
-    }
-
     async fn restore_dmm(&mut self) -> Result<(), Error<SPI::Error>> {
-        let dmm = self.state.runtime.dmm;
-        self.write_dmm_mode(dmm).await?;
+        self.write_bytes(&[registers::DMM, self.state.runtime.dmm])
+            .await?;
+        self.pending_dmm_restore = None;
         Ok(())
     }
 }
@@ -511,12 +597,12 @@ where
     }
 
     pub fn raw_write_register(&mut self, register: u8, value: u8) -> Result<(), Error<SPI::Error>> {
-        let tx = [register, value];
-        let mut ops = [BlockingOperation::Write(&tx)];
-        self.bus.transaction(&mut ops).map_err(Error::Spi)
+        self.recover_display_write()?;
+        self.write_bytes(&[register, value])
     }
 
     pub fn raw_read_register(&mut self, register: u8) -> Result<u8, Error<SPI::Error>> {
+        self.recover_display_write()?;
         let mut value = [0_u8];
         let address = [register | registers::READ];
         let mut ops = [
@@ -533,9 +619,21 @@ where
     }
 
     fn write_end_string(&mut self) -> Result<(), Error<SPI::Error>> {
-        let tx = [registers::END_STRING];
-        let mut ops = [BlockingOperation::Write(&tx)];
+        self.write_bytes(&[registers::END_STRING])
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), Error<SPI::Error>> {
+        let mut ops = [BlockingOperation::Write(bytes)];
         self.bus.transaction(&mut ops).map_err(Error::Spi)
+    }
+
+    fn recover_display_write(&mut self) -> Result<(), Error<SPI::Error>> {
+        if let Some(dmm) = self.pending_dmm_restore {
+            self.write_end_string()?;
+            self.write_bytes(&[registers::DMM, dmm])?;
+            self.pending_dmm_restore = None;
+        }
+        Ok(())
     }
 
     fn detect_device_type(&mut self) -> Result<DeviceType, Error<SPI::Error>> {
@@ -611,7 +709,11 @@ where
                 };
                 return Ok(Max7456Blocking {
                     bus: self.bus,
-                    state: Configured { runtime: state },
+                    state: Configured {
+                        runtime: state,
+                        batch_display_writes: false,
+                    },
+                    pending_dmm_restore: None,
                 });
             }
         }
@@ -660,8 +762,11 @@ where
 
     /// Write the next contiguous dirty run, resizing the screen to match the driver if needed.
     pub fn flush_next(&mut self, screen: &mut Screen) -> Result<FlushState, Error<SPI::Error>> {
-        let (state, _) = self.flush_run(screen, usize::MAX)?;
-        Ok(state)
+        let Some((_, values)) = screen.dirty_run(self.geometry()) else {
+            return Ok(FlushState::NoChange);
+        };
+        let cells = values.len();
+        self.flush_chunk(screen, cells)
     }
 
     /// Write up to `max_cells` dirty cells, including across multiple runs.
@@ -694,7 +799,12 @@ where
         if max_cells == 0 {
             return Ok((FlushState::Partial, 0));
         }
-        let written = values.len().min(max_cells);
+        let limit = if self.state.batch_display_writes {
+            max_cells.min(DISPLAY_BATCH_CELLS)
+        } else {
+            max_cells
+        };
+        let written = values.len().min(limit);
         let (values, _) = values.split_at(written);
         self.write_display_run_at(DisplayPosition::from_index(start as u16), values)?;
         Ok((screen.commit_run(start, start + written), written))
@@ -711,9 +821,9 @@ where
         position: DisplayPosition,
         value: u8,
     ) -> Result<(), Error<SPI::Error>> {
+        self.recover_display_write()?;
         self.set_display_address(position.index())?;
-        self.raw_write_register(registers::DMDI, sanitize_display_byte(value))?;
-        Ok(())
+        self.write_bytes(&[registers::DMDI, sanitize_display_byte(value)])
     }
 
     pub fn write_display_run_at(
@@ -726,16 +836,42 @@ where
         if values.is_empty() {
             return Ok(());
         }
+        if self.state.batch_display_writes {
+            for (index, values) in values.chunks(DISPLAY_BATCH_CELLS).enumerate() {
+                let address = position.index() + (index * DISPLAY_BATCH_CELLS) as u16;
+                self.write_display_batch(DisplayPosition::from_index(address), values)?;
+            }
+            return Ok(());
+        }
         if let [value] = values {
             return self.write_display_byte(position, *value);
         }
 
-        self.write_dmm_mode(self.state.runtime.dmm | registers::DMM_AUTO_INCREMENT)?;
+        self.recover_display_write()?;
+        self.enable_display_auto_increment()?;
         self.set_display_address(position.index())?;
         for value in values {
-            self.raw_write_register(registers::DMDI, sanitize_display_byte(*value))?;
+            self.write_bytes(&[registers::DMDI, sanitize_display_byte(*value)])?;
         }
         self.write_end_string()?;
+        self.restore_dmm()
+    }
+
+    fn write_display_batch(
+        &mut self,
+        position: DisplayPosition,
+        values: &[u8],
+    ) -> Result<(), Error<SPI::Error>> {
+        if let [value] = values {
+            return self.write_display_byte(position, *value);
+        }
+
+        let mut buffer = [registers::END_STRING; DISPLAY_BATCH_CELLS + 1];
+        let payload = display_batch_payload(&mut buffer, values);
+        self.recover_display_write()?;
+        self.set_display_address(position.index())?;
+        self.enable_display_auto_increment()?;
+        self.write_bytes(payload)?;
         self.restore_dmm()
     }
 
@@ -757,19 +893,38 @@ where
     }
 
     fn set_display_address(&mut self, position: u16) -> Result<(), Error<SPI::Error>> {
-        self.raw_write_register(registers::DMAH, (position >> 8) as u8)?;
-        self.raw_write_register(registers::DMAL, position as u8)
+        let [high, low] = position.to_be_bytes();
+        self.write_bytes(&[registers::DMAH, high])?;
+        self.write_bytes(&[registers::DMAL, low])
     }
 
-    fn write_dmm_mode(&mut self, value: u8) -> Result<(), Error<SPI::Error>> {
-        self.raw_write_register(registers::DMM, value)
+    fn enable_display_auto_increment(&mut self) -> Result<(), Error<SPI::Error>> {
+        let dmm = self.state.runtime.dmm;
+        // Record the restore before I/O so a failed write or dropped future can recover.
+        self.pending_dmm_restore = Some(dmm);
+        self.write_bytes(&[registers::DMM, dmm | registers::DMM_AUTO_INCREMENT])
     }
 
     fn restore_dmm(&mut self) -> Result<(), Error<SPI::Error>> {
-        let dmm = self.state.runtime.dmm;
-        self.write_dmm_mode(dmm)?;
+        self.write_bytes(&[registers::DMM, self.state.runtime.dmm])?;
+        self.pending_dmm_restore = None;
         Ok(())
     }
+}
+
+fn display_batch_payload<'a>(
+    buffer: &'a mut [u8; DISPLAY_BATCH_CELLS + 1],
+    values: &[u8],
+) -> &'a [u8] {
+    debug_assert!(
+        values.len() <= DISPLAY_BATCH_CELLS,
+        "display batch must leave room for its terminator"
+    );
+    let (payload, _) = buffer.split_at_mut(values.len() + 1);
+    for (byte, value) in payload.iter_mut().zip(values.iter().copied()) {
+        *byte = sanitize_display_byte(value);
+    }
+    payload
 }
 
 fn vm0_value(config: Config, video_mode: VideoMode) -> u8 {
@@ -1492,17 +1647,281 @@ mod test {
         }
     }
 
+    #[test]
+    fn test_batched_flush_keeps_completed_batch_on_spi_error() {
+        let config = Config {
+            invert: true,
+            ..test_config()
+        };
+        let dmm = registers::DMM_INVERT_PIXEL_COLOR;
+        let mut expectations =
+            init_success_expectations_with_config(registers::CMAL_CA8_BIT, config, None);
+        let mut start = 0;
+        while start < 480 {
+            let cells = usize::from((480_u16 - start).min(DISPLAY_BATCH_CELLS as u16));
+            push_batch(&mut expectations, start, &vec![b' '; cells], dmm);
+            start += cells as u16;
+        }
+        push_batch(&mut expectations, 240, &[b'A'; DISPLAY_BATCH_CELLS], dmm);
+        push_batch_setup(&mut expectations, 304, dmm);
+        push_end_string(&mut expectations);
+        push_write(&mut expectations, registers::DMM, dmm);
+        push_batch(&mut expectations, 304, b"XY", dmm);
+
+        let spi = InterruptBatch {
+            spi: SpiMock::new(&expectations),
+            interrupt: true,
+        };
+        let mut driver = Max7456Blocking::new(spi)
+            .init(&mut NoopDelay, config)
+            .unwrap();
+        assert!(!driver.display_write_batching());
+        driver.set_display_write_batching(true);
+        assert!(driver.display_write_batching());
+        let mut screen = driver.screen();
+        driver.flush(&mut screen).unwrap();
+        for row in 8..10 {
+            screen.write_bytes(0, row, &[b'A'; 30]).unwrap();
+        }
+        screen.write_bytes(0, 10, b"AAAAXY").unwrap();
+
+        assert_eq!(
+            driver.flush_chunk(&mut screen, 66),
+            Err(Error::Spi(embedded_hal::spi::ErrorKind::Other))
+        );
+        assert!(!screen.is_clean());
+        assert_eq!(
+            driver.flush_next(&mut screen).unwrap(),
+            FlushState::Complete
+        );
+        assert!(screen.is_clean());
+        driver.release().spi.done();
+    }
+
+    #[futures_test::test]
+    async fn test_batched_flush_recovers_after_cancellation() {
+        use core::future::Future;
+        use core::pin::pin;
+        use core::task::{Context, Waker};
+
+        let config = test_config();
+        let mut expectations = init_success_expectations(registers::CMAL_CA8_BIT);
+        push_display_run(&mut expectations, 0, &[b' '; 480]);
+        push_batch_setup(&mut expectations, 10, 0);
+        push_end_string(&mut expectations);
+        push_write(&mut expectations, registers::DMM, 0);
+        push_read(&mut expectations, registers::STAT, 0);
+        push_batch(&mut expectations, 10, b"XY", 0);
+        // Direct writes also split and sanitize each payload, including the address high byte.
+        push_batch(&mut expectations, 255, &[b' '; DISPLAY_BATCH_CELLS], 0);
+        push_display_byte(&mut expectations, 319, b'Z');
+
+        let spi = InterruptBatch {
+            spi: SpiMock::new(&expectations),
+            interrupt: true,
+        };
+        let mut driver = Max7456Async::new(spi)
+            .init(&mut AsyncNoopDelay, config)
+            .await
+            .unwrap();
+        let mut screen = driver.screen();
+        driver.flush(&mut screen).await.unwrap();
+        driver.set_display_write_batching(true);
+        screen.write_bytes(10, 0, b"XY").unwrap();
+
+        {
+            let mut flush = pin!(driver.flush_chunk(&mut screen, 64));
+            let mut context = Context::from_waker(Waker::noop());
+            assert!(flush.as_mut().poll(&mut context).is_pending());
+        }
+
+        assert!(!screen.is_clean());
+        driver.read_status().await.unwrap();
+        assert_eq!(
+            driver.flush_chunk(&mut screen, 64).await.unwrap(),
+            FlushState::Complete
+        );
+        let mut values = vec![registers::END_STRING; DISPLAY_BATCH_CELLS];
+        values.push(b'Z');
+        let position = DisplayPosition::from_index(255);
+        driver
+            .write_display_run_at(position, &values)
+            .await
+            .unwrap();
+        driver.release().spi.done();
+    }
+
+    #[test]
+    fn test_default_display_run_recovers_after_spi_error() {
+        let config = test_config();
+        let mut expectations = init_success_expectations(registers::CMAL_CA8_BIT);
+        push_write(
+            &mut expectations,
+            registers::DMM,
+            registers::DMM_AUTO_INCREMENT,
+        );
+        push_display_address(&mut expectations, 10);
+        push_write(&mut expectations, registers::DMDI, b'A');
+        push_end_string(&mut expectations);
+        push_write(&mut expectations, registers::DMM, 0);
+        push_write(
+            &mut expectations,
+            registers::DMM,
+            registers::DMM_INVERT_PIXEL_COLOR,
+        );
+        push_display_byte(&mut expectations, 10, b'Q');
+
+        let spi = FailDisplayWrite {
+            spi: SpiMock::new(&expectations),
+            fail_next_x: true,
+        };
+        let mut driver = Max7456Blocking::new(spi)
+            .init(&mut NoopDelay, config)
+            .unwrap();
+        assert_eq!(
+            driver.write_text(10, 0, b"AX"),
+            Err(Error::Spi(embedded_hal::spi::ErrorKind::Other))
+        );
+        driver.set_invert(true).unwrap();
+        assert_eq!(driver.state().dmm, registers::DMM_INVERT_PIXEL_COLOR);
+        driver.write_char(10, 0, b'Q').unwrap();
+        driver.release().spi.done();
+    }
+
+    #[futures_test::test]
+    async fn test_default_flush_recovers_after_cancellation() {
+        use core::future::Future;
+        use core::pin::pin;
+        use core::task::{Context, Waker};
+
+        let config = test_config();
+        let mut expectations = init_success_expectations(registers::CMAL_CA8_BIT);
+        push_display_run(&mut expectations, 0, &[b' '; 480]);
+        push_write(
+            &mut expectations,
+            registers::DMM,
+            registers::DMM_AUTO_INCREMENT,
+        );
+        push_display_address(&mut expectations, 10);
+        push_write(&mut expectations, registers::DMDI, b'A');
+        push_end_string(&mut expectations);
+        push_write(&mut expectations, registers::DMM, 0);
+        push_display_run(&mut expectations, 10, b"AX");
+
+        let spi = InterruptBatch {
+            spi: SpiMock::new(&expectations),
+            interrupt: true,
+        };
+        let mut driver = Max7456Async::new(spi)
+            .init(&mut AsyncNoopDelay, config)
+            .await
+            .unwrap();
+        let mut screen = driver.screen();
+        driver.flush(&mut screen).await.unwrap();
+        screen.write_bytes(10, 0, b"AX").unwrap();
+
+        {
+            let mut flush = pin!(driver.flush_next(&mut screen));
+            let mut context = Context::from_waker(Waker::noop());
+            assert!(flush.as_mut().poll(&mut context).is_pending());
+        }
+
+        assert!(!screen.is_clean());
+        assert_eq!(
+            driver.flush_next(&mut screen).await.unwrap(),
+            FlushState::Complete
+        );
+        assert!(screen.is_clean());
+        driver.release().spi.done();
+    }
+
+    #[derive(Debug)]
+    struct InterruptBatch {
+        spi: SpiMock<u8>,
+        interrupt: bool,
+    }
+
+    impl embedded_hal::spi::ErrorType for InterruptBatch {
+        type Error = embedded_hal::spi::ErrorKind;
+    }
+
+    impl BlockingSpiDevice for InterruptBatch {
+        fn transaction(
+            &mut self,
+            operations: &mut [BlockingOperation<'_, u8>],
+        ) -> Result<(), Self::Error> {
+            if self.interrupt
+                && matches!(
+                    operations,
+                    [BlockingOperation::Write([
+                        b'X',
+                        b'Y',
+                        registers::END_STRING
+                    ])]
+                )
+            {
+                self.interrupt = false;
+                return Err(embedded_hal::spi::ErrorKind::Other);
+            }
+            BlockingSpiDevice::transaction(&mut self.spi, operations)
+        }
+    }
+
+    impl AsyncSpiDevice for InterruptBatch {
+        async fn transaction(
+            &mut self,
+            operations: &mut [AsyncOperation<'_, u8>],
+        ) -> Result<(), Self::Error> {
+            if self.interrupt
+                && matches!(
+                    operations,
+                    [AsyncOperation::Write([b'X', b'Y', registers::END_STRING])]
+                        | [AsyncOperation::Write([registers::DMDI, b'X'])]
+                )
+            {
+                self.interrupt = false;
+                core::future::pending::<()>().await;
+            }
+            AsyncSpiDevice::transaction(&mut self.spi, operations).await
+        }
+    }
+
+    fn push_batch_setup(expectations: &mut Vec<SpiTransaction<u8>>, index: u16, dmm: u8) {
+        push_display_address(expectations, index);
+        push_write(
+            expectations,
+            registers::DMM,
+            dmm | registers::DMM_AUTO_INCREMENT,
+        );
+    }
+
+    fn push_batch(expectations: &mut Vec<SpiTransaction<u8>>, index: u16, values: &[u8], dmm: u8) {
+        push_batch_setup(expectations, index, dmm);
+        let mut payload = values.to_vec();
+        payload.push(registers::END_STRING);
+        expectations.extend([
+            SpiTransaction::transaction_start(),
+            SpiTransaction::write_vec(payload),
+            SpiTransaction::transaction_end(),
+        ]);
+        push_write(expectations, registers::DMM, dmm);
+    }
+
+    fn push_end_string(expectations: &mut Vec<SpiTransaction<u8>>) {
+        expectations.extend([
+            SpiTransaction::transaction_start(),
+            SpiTransaction::write_vec(vec![registers::END_STRING]),
+            SpiTransaction::transaction_end(),
+        ]);
+    }
+
     fn push_display_run(expectations: &mut Vec<SpiTransaction<u8>>, index: u16, values: &[u8]) {
         push_write(expectations, registers::DMM, registers::DMM_AUTO_INCREMENT);
         push_display_address(expectations, index);
         for value in values {
             push_write(expectations, registers::DMDI, *value);
         }
-        expectations.extend([
-            SpiTransaction::transaction_start(),
-            SpiTransaction::write_vec(vec![registers::END_STRING]),
-            SpiTransaction::transaction_end(),
-        ]);
+        push_end_string(expectations);
         push_write(expectations, registers::DMM, 0);
     }
 
