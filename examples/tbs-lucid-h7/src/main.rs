@@ -50,7 +50,10 @@ async fn main(_spawner: Spawner) {
             };
             info!(
                 "Detected OSD chip: {}, mode={:?}, rows={}, cols={}",
-                name, state.video_mode, state.geometry.rows, state.geometry.columns
+                name,
+                state.video_mode,
+                state.geometry.rows(),
+                state.geometry.columns()
             );
             match max7456.write_text(0, 0, b"uf-max7456").await {
                 Ok(()) => info!("OSD write ok"),
@@ -65,10 +68,7 @@ async fn main(_spawner: Spawner) {
                 Error::NvrBusyTimeout => info!("OSD NVR busy timeout"),
                 Error::Spi(_) => info!("OSD SPI transaction failed"),
                 Error::Config(_) => info!("InvalidConfig"),
-                Error::InputTooLong { .. } => info!("InputTooLong"),
-                Error::OutOfBounds { .. } | Error::InvalidCoordinate { .. } => {
-                    info!("OSD internal state error")
-                }
+                Error::Screen(error) => info!("OSD screen error: {:?}", error),
             }
         }
     }
