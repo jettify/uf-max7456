@@ -8,19 +8,39 @@ use crate::config::SyncSource;
 use crate::config::VideoMode;
 use crate::error::ConfigError;
 use crate::error::ConfigField;
+use crate::registers;
 use crate::registers::sanitize_display_byte;
-use crate::registers::{self};
 
 // VM0 bit 7 is reserved on MAX7456 and selects external composite sync on AT7456E.
 const MAX7456_VM0_MASK: u8 = 0x7f;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ConfigRegisters {
-    pub(super) vm0: u8,
+    vm0: u8,
     vm1: u8,
     dmm: u8,
     offsets: [(u8, u8); 2],
     brightness: u8,
+}
+
+pub(super) struct RegisterCheck {
+    pub(super) register: u8,
+    expected: u8,
+    mask: u8,
+}
+
+impl RegisterCheck {
+    fn new(register: u8, expected: u8, mask: u8) -> Self {
+        Self {
+            register,
+            expected,
+            mask,
+        }
+    }
+
+    pub(super) fn matches(&self, observed: u8) -> bool {
+        observed & self.mask == self.expected
+    }
 }
 
 impl ConfigRegisters {
@@ -42,19 +62,32 @@ impl ConfigRegisters {
             .chain(brightness_writes(self.brightness))
     }
 
-    pub(super) fn stall_checks(self) -> [(u8, u8, u8); 5] {
+    pub(super) fn vm0_matches(self, device: DeviceType, observed: u8) -> bool {
+        let mask = match device {
+            DeviceType::Max7456 => MAX7456_VM0_MASK,
+            DeviceType::At7456e => u8::MAX,
+        };
+        observed & mask == self.vm0
+    }
+
+    pub(super) fn needs_secondary_stall_checks(self) -> bool {
+        // NTSC with the overlay disabled can have the same VM0 as a reset chip.
+        self.vm0 == 0
+    }
+
+    pub(super) fn stall_checks(self) -> [RegisterCheck; 5] {
         let [(hos, horizontal), (vos, vertical)] = self.offsets;
         [
-            (registers::RB0, self.brightness, 0x0f),
-            (registers::VM1, self.vm1, 0xff),
+            RegisterCheck::new(registers::RB0, self.brightness, 0x0f),
+            RegisterCheck::new(registers::VM1, self.vm1, 0xff),
             // Ignore reserved bits and the transient display clear command.
-            (
+            RegisterCheck::new(
                 registers::DMM,
                 self.dmm,
                 0x7f & !registers::DMM_CLEAR_DISPLAY_VERT,
             ),
-            (hos, horizontal, 0x3f),
-            (vos, vertical, 0x1f),
+            RegisterCheck::new(hos, horizontal, 0x3f),
+            RegisterCheck::new(vos, vertical, 0x1f),
         ]
     }
 }
@@ -77,14 +110,6 @@ pub(super) fn display_batch_payload<'a>(
         *byte = sanitize_display_byte(value);
     }
     payload
-}
-
-pub(super) fn vm0_matches(device: DeviceType, observed: u8, expected: u8) -> bool {
-    let mask = match device {
-        DeviceType::Max7456 => MAX7456_VM0_MASK,
-        DeviceType::At7456e => u8::MAX,
-    };
-    observed & mask == expected
 }
 
 pub(super) fn vm0_value(config: Config, video_mode: VideoMode) -> u8 {

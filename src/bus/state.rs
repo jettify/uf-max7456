@@ -1,20 +1,46 @@
 use core::fmt;
 
 use super::Configured;
+use super::DISPLAY_BATCH_CELLS;
 use super::DisplayPosition;
 use super::RuntimeState;
+use super::Status;
 use super::encoding::ConfigRegisters;
+use super::encoding::brightness_register;
+use super::encoding::brightness_writes;
+use super::encoding::detected_video_mode;
+use super::encoding::dmm_value;
+use super::encoding::offset_writes;
+use super::encoding::runtime_state_from_config;
+use super::encoding::vm0_value;
+use super::encoding::vm1_value;
+use crate::config::BackgroundMode;
 use crate::config::Config;
 use crate::config::MAX_SCREEN_CELLS;
 use crate::config::ScreenGeometry;
+use crate::config::VideoMode;
+use crate::error::ConfigError;
 use crate::error::ScreenError;
+use crate::registers;
 use crate::registers::sanitize_display_byte;
-use crate::registers::{self};
 use crate::screen::FlushState;
 use crate::screen::Screen;
 
 // Display writes sanitize END_STRING, so it can mark a cell with unknown contents.
 const UNSYNCED: u8 = registers::END_STRING;
+
+pub(super) struct DisplayRun<'a> {
+    pub(super) position: DisplayPosition,
+    pub(super) values: &'a [u8],
+}
+
+pub(super) struct RuntimeUpdate<W> {
+    pub(super) writes: W,
+    pub(super) config: Config,
+    pub(super) runtime: RuntimeState,
+}
+
+type SingleRegisterUpdate = RuntimeUpdate<[(u8, u8); 1]>;
 
 #[derive(Debug, Default)]
 pub(super) struct Recovery {
@@ -71,6 +97,121 @@ impl Configured {
         }
     }
 
+    pub(super) fn config_registers(&self) -> ConfigRegisters {
+        ConfigRegisters::new(self.config, self.runtime)
+    }
+
+    pub(super) fn plan_video_mode(
+        &self,
+        requested: VideoMode,
+        status: Option<Status>,
+    ) -> Result<Option<SingleRegisterUpdate>, ConfigError> {
+        let active = self.runtime.video_mode;
+        let resolved = match requested {
+            VideoMode::Auto => status.and_then(detected_video_mode).unwrap_or(active),
+            mode => mode,
+        };
+        if resolved == active {
+            return Ok(None);
+        }
+
+        let config = Config {
+            video_mode: requested,
+            ..self.config
+        };
+        let runtime = runtime_state_from_config(self.runtime.device_type, config, resolved)?;
+        Ok(Some(RuntimeUpdate {
+            writes: [(registers::VM0, runtime.vm0)],
+            config,
+            runtime,
+        }))
+    }
+
+    pub(super) fn plan_brightness(
+        &self,
+        black: u8,
+        white: u8,
+    ) -> Result<RuntimeUpdate<impl Iterator<Item = (u8, u8)> + use<>>, ConfigError> {
+        let config = self.config.with_brightness(black, white)?;
+        Ok(RuntimeUpdate {
+            writes: brightness_writes(brightness_register(black, white)),
+            config,
+            runtime: self.runtime,
+        })
+    }
+
+    pub(super) fn plan_offsets(
+        &self,
+        horizontal: i8,
+        vertical: i8,
+    ) -> Result<RuntimeUpdate<[(u8, u8); 2]>, ConfigError> {
+        let config = self.config.with_offsets(horizontal, vertical)?;
+        Ok(RuntimeUpdate {
+            writes: offset_writes(config),
+            config,
+            runtime: self.runtime,
+        })
+    }
+
+    pub(super) fn plan_background(
+        &self,
+        mode: BackgroundMode,
+        gray: u8,
+    ) -> Result<SingleRegisterUpdate, ConfigError> {
+        let config = Config {
+            background_mode: mode,
+            ..self.config.with_gray_background(gray)?
+        };
+        let vm1 = vm1_value(config);
+        Ok(RuntimeUpdate {
+            writes: [(registers::VM1, vm1)],
+            config,
+            runtime: RuntimeState {
+                vm1,
+                ..self.runtime
+            },
+        })
+    }
+
+    pub(super) fn plan_osd_enabled(&self, enabled: bool) -> SingleRegisterUpdate {
+        let config = self.config.with_osd_enabled(enabled);
+        let vm0 = vm0_value(config, self.runtime.video_mode);
+        RuntimeUpdate {
+            writes: [(registers::VM0, vm0)],
+            config,
+            runtime: RuntimeState {
+                vm0,
+                ..self.runtime
+            },
+        }
+    }
+
+    pub(super) fn plan_invert(&self, invert: bool) -> SingleRegisterUpdate {
+        let config = self.config.with_invert(invert);
+        let dmm = dmm_value(config);
+        RuntimeUpdate {
+            writes: [(registers::DMM, dmm)],
+            config,
+            runtime: RuntimeState {
+                dmm,
+                ..self.runtime
+            },
+        }
+    }
+
+    pub(super) fn commit_runtime_settings(
+        &mut self,
+        config: Config,
+        runtime: RuntimeState,
+        recovery: &mut Recovery,
+    ) {
+        if self.runtime.video_mode != runtime.video_mode || self.runtime.dmm != runtime.dmm {
+            self.invalidate_display(recovery);
+        }
+        self.config = config;
+        self.runtime = runtime;
+    }
+
     pub(super) fn check_geometry(&self, screen: &Screen) -> Result<(), ScreenError> {
         let expected = self.runtime.geometry;
         let got = screen.geometry();
@@ -103,28 +244,67 @@ impl Configured {
             && self.shadow.get(..screen.as_slice().len()) == Some(screen.as_slice())
     }
 
-    pub(super) fn dirty_run<'a>(&self, screen: &'a Screen) -> Option<(usize, &'a [u8])> {
+    pub(super) fn flush_status(
+        &self,
+        screen: &Screen,
+        recovery: &Recovery,
+    ) -> Result<FlushState, ScreenError> {
+        self.check_geometry(screen)?;
+        if self.is_synced(screen, recovery) {
+            Ok(FlushState::NoChange)
+        } else {
+            Ok(FlushState::Partial)
+        }
+    }
+
+    pub(super) fn next_dirty_run<'a>(&mut self, screen: &'a Screen) -> Option<DisplayRun<'a>> {
+        self.plan_dirty_run(screen, usize::MAX)
+    }
+
+    pub(super) fn next_chunk_run<'a>(
+        &mut self,
+        screen: &'a Screen,
+        remaining: usize,
+    ) -> Option<DisplayRun<'a>> {
+        let limit = if self.batch_display_writes {
+            remaining.min(DISPLAY_BATCH_CELLS)
+        } else {
+            remaining
+        };
+        self.plan_dirty_run(screen, limit)
+    }
+
+    fn plan_dirty_run<'a>(&mut self, screen: &'a Screen, limit: usize) -> Option<DisplayRun<'a>> {
         let scan_pos = self.scan_pos as usize;
         let cells = screen.as_slice().iter().zip(&self.shadow).enumerate();
-        let (start, _) = cells
+        let Some((start, _)) = cells
             .clone()
             .skip(scan_pos)
             .chain(cells.take(scan_pos))
-            .find(|(_, (desired, written))| desired != written)?;
+            .find(|(_, (desired, written))| desired != written)
+        else {
+            self.scan_pos = 0;
+            return None;
+        };
         let desired = screen.as_slice().get(start..)?;
         let len = desired
             .iter()
             .zip(self.shadow.get(start..)?)
+            .take(limit)
             .take_while(|(desired, written)| desired != written)
             .count();
-        Some((start, desired.get(..len)?))
+        Some(DisplayRun {
+            position: DisplayPosition::from_index(start as u16),
+            values: desired.get(..len)?,
+        })
     }
 
-    pub(super) fn finish_run(&mut self, screen: &Screen, end: usize) -> FlushState {
+    pub(super) fn finish_run(&mut self, screen: &Screen, run: DisplayRun<'_>) -> FlushState {
         if self.shadow_matches(screen) {
             self.scan_pos = 0;
             FlushState::Complete
         } else {
+            let end = usize::from(run.position.index()) + run.values.len();
             self.scan_pos = (end % screen.as_slice().len()) as u16;
             FlushState::Partial
         }

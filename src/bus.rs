@@ -21,18 +21,12 @@ mod encoding;
 mod state;
 
 use self::encoding::ConfigRegisters;
-use self::encoding::brightness_register;
-use self::encoding::brightness_writes;
 use self::encoding::detected_video_mode;
 use self::encoding::display_batch_payload;
-use self::encoding::dmm_value;
 use self::encoding::glyph_address;
-use self::encoding::offset_writes;
 use self::encoding::runtime_state_from_config;
-use self::encoding::vm0_matches;
-use self::encoding::vm0_value;
-use self::encoding::vm1_value;
 use self::state::Recovery;
+use self::state::RuntimeUpdate;
 use self::state::check_display_range;
 use self::state::display_position;
 use self::state::display_slice_len;
@@ -662,17 +656,16 @@ where
         delay: &mut impl AsyncDelayNs,
     ) -> Result<bool, Error<SPI::Error>> {
         let config = self.state.config;
-        let expected = ConfigRegisters::new(config, self.state.runtime);
+        let expected = self.state.config_registers();
         // raw_read_register sends the terminator as part of any tracked DMM recovery.
         if self.recovery.dmm_restore.is_none() {
             self.write_end_string().await?;
         }
         let vm0 = self.raw_read_register(registers::VM0).await?;
-        let vm0_matches = vm0_matches(self.state.runtime.device_type, vm0, expected.vm0);
-        // NTSC with the overlay disabled can have the same VM0 as a reset chip.
         if self.recovery.config_restore.is_none()
-            && vm0_matches
-            && (expected.vm0 != 0 || self.stall_registers_match(expected).await?)
+            && expected.vm0_matches(self.state.runtime.device_type, vm0)
+            && (!expected.needs_secondary_stall_checks()
+                || self.stall_registers_match(expected).await?)
         {
             if self.recovery.vm0_restore.is_some() {
                 self.finish_glyph_write(delay).await?;
@@ -699,8 +692,9 @@ where
         &mut self,
         expected: ConfigRegisters,
     ) -> Result<bool, Error<SPI::Error>> {
-        for (register, value, mask) in expected.stall_checks() {
-            if self.raw_read_register(register).await? & mask != value {
+        for check in expected.stall_checks() {
+            let observed = self.raw_read_register(check.register).await?;
+            if !check.matches(observed) {
                 return Ok(false);
             }
         }
@@ -727,36 +721,24 @@ where
         &mut self,
         mode: VideoMode,
     ) -> Result<Option<VideoMode>, Error<SPI::Error>> {
-        let active = self.state.runtime.video_mode;
-        let resolved = match mode {
-            VideoMode::Auto => detected_video_mode(self.read_status().await?).unwrap_or(active),
-            mode => mode,
+        let status = if mode == VideoMode::Auto {
+            Some(self.read_status().await?)
+        } else {
+            None
         };
-        if resolved == active {
+        let Some(update) = self.state.plan_video_mode(mode, status)? else {
             self.state.config.video_mode = mode;
             return Ok(None);
-        }
-
-        let config = Config {
-            video_mode: mode,
-            ..self.state.config
         };
-        let state = runtime_state_from_config(self.state.runtime.device_type, config, resolved)?;
-        self.write_runtime_registers([(registers::VM0, state.vm0)])
-            .await?;
-        self.state.config = config;
-        self.state.runtime = state;
-        self.invalidate_display();
+        let resolved = update.runtime.video_mode;
+        self.apply_runtime_update(update).await?;
         Ok(Some(resolved))
     }
 
     /// Set the black and white levels (both 0–3) for all display rows.
     pub async fn set_brightness(&mut self, black: u8, white: u8) -> Result<(), Error<SPI::Error>> {
-        let config = self.state.config.with_brightness(black, white)?;
-        self.write_runtime_registers(brightness_writes(brightness_register(black, white)))
-            .await?;
-        self.state.config = config;
-        Ok(())
+        let update = self.state.plan_brightness(black, white)?;
+        self.apply_runtime_update(update).await
     }
 
     /// Set the horizontal and vertical offsets using the same units as [`Config::with_offsets`].
@@ -765,10 +747,8 @@ where
         horizontal: i8,
         vertical: i8,
     ) -> Result<(), Error<SPI::Error>> {
-        let config = self.state.config.with_offsets(horizontal, vertical)?;
-        self.write_runtime_registers(offset_writes(config)).await?;
-        self.state.config = config;
-        Ok(())
+        let update = self.state.plan_offsets(horizontal, vertical)?;
+        self.apply_runtime_update(update).await
     }
 
     /// Set the background mode and gray level (0–7).
@@ -779,52 +759,32 @@ where
         mode: BackgroundMode,
         gray: u8,
     ) -> Result<(), Error<SPI::Error>> {
-        let config = Config {
-            background_mode: mode,
-            ..self.state.config.with_gray_background(gray)?
-        };
-        let vm1 = vm1_value(config);
-        self.write_runtime_registers([(registers::VM1, vm1)])
-            .await?;
-        self.state.config = config;
-        self.state.runtime.vm1 = vm1;
-        Ok(())
+        let update = self.state.plan_background(mode, gray)?;
+        self.apply_runtime_update(update).await
     }
 
     /// Enable or hide the overlay without clearing the display cells.
     pub async fn set_osd_enabled(&mut self, enabled: bool) -> Result<(), Error<SPI::Error>> {
-        let config = self.state.config.with_osd_enabled(enabled);
-        let vm0 = vm0_value(config, self.state.runtime.video_mode);
-        self.write_runtime_registers([(registers::VM0, vm0)])
-            .await?;
-        self.state.config = config;
-        self.state.runtime.vm0 = vm0;
-        Ok(())
+        let update = self.state.plan_osd_enabled(enabled);
+        self.apply_runtime_update(update).await
     }
 
     pub async fn set_invert(&mut self, invert: bool) -> Result<(), Error<SPI::Error>> {
-        let config = self.state.config.with_invert(invert);
-        let dmm = dmm_value(config);
-        self.write_runtime_registers([(registers::DMM, dmm)])
-            .await?;
-        if self.state.runtime.dmm != dmm {
-            self.invalidate_display();
-        }
-        self.state.config = config;
-        self.state.runtime.dmm = dmm;
-        Ok(())
+        let update = self.state.plan_invert(invert);
+        self.apply_runtime_update(update).await
     }
 
-    async fn write_runtime_registers(
+    async fn apply_runtime_update(
         &mut self,
-        writes: impl IntoIterator<Item = (u8, u8)>,
+        update: RuntimeUpdate<impl IntoIterator<Item = (u8, u8)>>,
     ) -> Result<(), Error<SPI::Error>> {
         self.recover_pending_write().await?;
         // Restore the last committed configuration if SPI fails or the write is cancelled.
-        self.recovery.config_restore =
-            Some(ConfigRegisters::new(self.state.config, self.state.runtime));
-        self.write_registers(writes).await?;
+        self.recovery.config_restore = Some(self.state.config_registers());
+        self.write_registers(update.writes).await?;
         self.recovery.config_restore = None;
+        self.state
+            .commit_runtime_settings(update.config, update.runtime, &mut self.recovery);
         Ok(())
     }
 
@@ -854,13 +814,11 @@ where
     /// Returns [`ScreenError::GeometryMismatch`] if the screen geometry differs.
     pub async fn flush_next(&mut self, screen: &Screen) -> Result<FlushState, Error<SPI::Error>> {
         self.prepare_flush(screen).await?;
-        let Some((start, values)) = self.state.dirty_run(screen) else {
-            self.state.scan_pos = 0;
+        let Some(run) = self.state.next_dirty_run(screen) else {
             return Ok(FlushState::NoChange);
         };
-        self.write_display_run_at(DisplayPosition::from_index(start as u16), values)
-            .await?;
-        Ok(self.state.finish_run(screen, start + values.len()))
+        self.write_display_run_at(run.position, run.values).await?;
+        Ok(self.state.finish_run(screen, run))
     }
 
     /// Write up to `max_cells` dirty cells, including across multiple runs.
@@ -875,31 +833,17 @@ where
         max_cells: usize,
     ) -> Result<FlushState, Error<SPI::Error>> {
         if max_cells == 0 {
-            self.state.check_geometry(screen)?;
-            return Ok(if self.is_synced(screen) {
-                FlushState::NoChange
-            } else {
-                FlushState::Partial
-            });
+            return Ok(self.state.flush_status(screen, &self.recovery)?);
         }
         self.prepare_flush(screen).await?;
         let mut remaining = max_cells;
         loop {
-            let Some((start, values)) = self.state.dirty_run(screen) else {
-                self.state.scan_pos = 0;
+            let Some(run) = self.state.next_chunk_run(screen, remaining) else {
                 return Ok(FlushState::NoChange);
             };
-            let limit = if self.state.batch_display_writes {
-                remaining.min(DISPLAY_BATCH_CELLS)
-            } else {
-                remaining
-            };
-            let written = values.len().min(limit);
-            let (values, _) = values.split_at(written);
-            self.write_display_run_at(DisplayPosition::from_index(start as u16), values)
-                .await?;
-            remaining -= written;
-            let state = self.state.finish_run(screen, start + written);
+            self.write_display_run_at(run.position, run.values).await?;
+            remaining -= run.values.len();
+            let state = self.state.finish_run(screen, run);
             if state == FlushState::Complete || remaining == 0 {
                 return Ok(state);
             }
@@ -1368,17 +1312,15 @@ where
         delay: &mut impl BlockingDelayNs,
     ) -> Result<bool, Error<SPI::Error>> {
         let config = self.state.config;
-        let expected = ConfigRegisters::new(config, self.state.runtime);
+        let expected = self.state.config_registers();
         // raw_read_register sends the terminator as part of any tracked DMM recovery.
         if self.recovery.dmm_restore.is_none() {
             self.write_end_string()?;
         }
         let vm0 = self.raw_read_register(registers::VM0)?;
-        let vm0_matches = vm0_matches(self.state.runtime.device_type, vm0, expected.vm0);
-        // NTSC with the overlay disabled can have the same VM0 as a reset chip.
         if self.recovery.config_restore.is_none()
-            && vm0_matches
-            && (expected.vm0 != 0 || self.stall_registers_match(expected)?)
+            && expected.vm0_matches(self.state.runtime.device_type, vm0)
+            && (!expected.needs_secondary_stall_checks() || self.stall_registers_match(expected)?)
         {
             if self.recovery.vm0_restore.is_some() {
                 self.finish_glyph_write(delay)?;
@@ -1405,8 +1347,9 @@ where
         &mut self,
         expected: ConfigRegisters,
     ) -> Result<bool, Error<SPI::Error>> {
-        for (register, value, mask) in expected.stall_checks() {
-            if self.raw_read_register(register)? & mask != value {
+        for check in expected.stall_checks() {
+            let observed = self.raw_read_register(check.register)?;
+            if !check.matches(observed) {
                 return Ok(false);
             }
         }
@@ -1433,42 +1376,30 @@ where
         &mut self,
         mode: VideoMode,
     ) -> Result<Option<VideoMode>, Error<SPI::Error>> {
-        let active = self.state.runtime.video_mode;
-        let resolved = match mode {
-            VideoMode::Auto => detected_video_mode(self.read_status()?).unwrap_or(active),
-            mode => mode,
+        let status = if mode == VideoMode::Auto {
+            Some(self.read_status()?)
+        } else {
+            None
         };
-        if resolved == active {
+        let Some(update) = self.state.plan_video_mode(mode, status)? else {
             self.state.config.video_mode = mode;
             return Ok(None);
-        }
-
-        let config = Config {
-            video_mode: mode,
-            ..self.state.config
         };
-        let state = runtime_state_from_config(self.state.runtime.device_type, config, resolved)?;
-        self.write_runtime_registers([(registers::VM0, state.vm0)])?;
-        self.state.config = config;
-        self.state.runtime = state;
-        self.invalidate_display();
+        let resolved = update.runtime.video_mode;
+        self.apply_runtime_update(update)?;
         Ok(Some(resolved))
     }
 
     /// Set the black and white levels (both 0–3) for all display rows.
     pub fn set_brightness(&mut self, black: u8, white: u8) -> Result<(), Error<SPI::Error>> {
-        let config = self.state.config.with_brightness(black, white)?;
-        self.write_runtime_registers(brightness_writes(brightness_register(black, white)))?;
-        self.state.config = config;
-        Ok(())
+        let update = self.state.plan_brightness(black, white)?;
+        self.apply_runtime_update(update)
     }
 
     /// Set the horizontal and vertical offsets using the same units as [`Config::with_offsets`].
     pub fn set_offsets(&mut self, horizontal: i8, vertical: i8) -> Result<(), Error<SPI::Error>> {
-        let config = self.state.config.with_offsets(horizontal, vertical)?;
-        self.write_runtime_registers(offset_writes(config))?;
-        self.state.config = config;
-        Ok(())
+        let update = self.state.plan_offsets(horizontal, vertical)?;
+        self.apply_runtime_update(update)
     }
 
     /// Set the background mode and gray level (0–7).
@@ -1479,49 +1410,32 @@ where
         mode: BackgroundMode,
         gray: u8,
     ) -> Result<(), Error<SPI::Error>> {
-        let config = Config {
-            background_mode: mode,
-            ..self.state.config.with_gray_background(gray)?
-        };
-        let vm1 = vm1_value(config);
-        self.write_runtime_registers([(registers::VM1, vm1)])?;
-        self.state.config = config;
-        self.state.runtime.vm1 = vm1;
-        Ok(())
+        let update = self.state.plan_background(mode, gray)?;
+        self.apply_runtime_update(update)
     }
 
     /// Enable or hide the overlay without clearing the display cells.
     pub fn set_osd_enabled(&mut self, enabled: bool) -> Result<(), Error<SPI::Error>> {
-        let config = self.state.config.with_osd_enabled(enabled);
-        let vm0 = vm0_value(config, self.state.runtime.video_mode);
-        self.write_runtime_registers([(registers::VM0, vm0)])?;
-        self.state.config = config;
-        self.state.runtime.vm0 = vm0;
-        Ok(())
+        let update = self.state.plan_osd_enabled(enabled);
+        self.apply_runtime_update(update)
     }
 
     pub fn set_invert(&mut self, invert: bool) -> Result<(), Error<SPI::Error>> {
-        let config = self.state.config.with_invert(invert);
-        let dmm = dmm_value(config);
-        self.write_runtime_registers([(registers::DMM, dmm)])?;
-        if self.state.runtime.dmm != dmm {
-            self.invalidate_display();
-        }
-        self.state.config = config;
-        self.state.runtime.dmm = dmm;
-        Ok(())
+        let update = self.state.plan_invert(invert);
+        self.apply_runtime_update(update)
     }
 
-    fn write_runtime_registers(
+    fn apply_runtime_update(
         &mut self,
-        writes: impl IntoIterator<Item = (u8, u8)>,
+        update: RuntimeUpdate<impl IntoIterator<Item = (u8, u8)>>,
     ) -> Result<(), Error<SPI::Error>> {
         self.recover_pending_write()?;
         // Restore the last committed configuration if SPI fails or the write is cancelled.
-        self.recovery.config_restore =
-            Some(ConfigRegisters::new(self.state.config, self.state.runtime));
-        self.write_registers(writes)?;
+        self.recovery.config_restore = Some(self.state.config_registers());
+        self.write_registers(update.writes)?;
         self.recovery.config_restore = None;
+        self.state
+            .commit_runtime_settings(update.config, update.runtime, &mut self.recovery);
         Ok(())
     }
 
@@ -1550,12 +1464,11 @@ where
     /// Returns [`ScreenError::GeometryMismatch`] if the screen geometry differs.
     pub fn flush_next(&mut self, screen: &Screen) -> Result<FlushState, Error<SPI::Error>> {
         self.prepare_flush(screen)?;
-        let Some((start, values)) = self.state.dirty_run(screen) else {
-            self.state.scan_pos = 0;
+        let Some(run) = self.state.next_dirty_run(screen) else {
             return Ok(FlushState::NoChange);
         };
-        self.write_display_run_at(DisplayPosition::from_index(start as u16), values)?;
-        Ok(self.state.finish_run(screen, start + values.len()))
+        self.write_display_run_at(run.position, run.values)?;
+        Ok(self.state.finish_run(screen, run))
     }
 
     /// Write up to `max_cells` dirty cells, including across multiple runs.
@@ -1570,30 +1483,17 @@ where
         max_cells: usize,
     ) -> Result<FlushState, Error<SPI::Error>> {
         if max_cells == 0 {
-            self.state.check_geometry(screen)?;
-            return Ok(if self.is_synced(screen) {
-                FlushState::NoChange
-            } else {
-                FlushState::Partial
-            });
+            return Ok(self.state.flush_status(screen, &self.recovery)?);
         }
         self.prepare_flush(screen)?;
         let mut remaining = max_cells;
         loop {
-            let Some((start, values)) = self.state.dirty_run(screen) else {
-                self.state.scan_pos = 0;
+            let Some(run) = self.state.next_chunk_run(screen, remaining) else {
                 return Ok(FlushState::NoChange);
             };
-            let limit = if self.state.batch_display_writes {
-                remaining.min(DISPLAY_BATCH_CELLS)
-            } else {
-                remaining
-            };
-            let written = values.len().min(limit);
-            let (values, _) = values.split_at(written);
-            self.write_display_run_at(DisplayPosition::from_index(start as u16), values)?;
-            remaining -= written;
-            let state = self.state.finish_run(screen, start + written);
+            self.write_display_run_at(run.position, run.values)?;
+            remaining -= run.values.len();
+            let state = self.state.finish_run(screen, run);
             if state == FlushState::Complete || remaining == 0 {
                 return Ok(state);
             }
@@ -1751,6 +1651,11 @@ where
 mod test {
     extern crate std;
 
+    use super::encoding::brightness_register;
+    use super::encoding::dmm_value;
+    use super::encoding::offset_writes;
+    use super::encoding::vm0_value;
+    use super::encoding::vm1_value;
     use super::*;
     use crate::error::ConfigError;
     use crate::error::ConfigField;
@@ -2540,6 +2445,29 @@ mod test {
         assert_eq!(driver.flush_next(&screen).unwrap(), FlushState::Partial);
         assert_eq!(driver.flush_next(&screen).unwrap(), FlushState::Complete);
         assert_eq!(driver.flush_next(&screen).unwrap(), FlushState::NoChange);
+        assert!(driver.is_synced(&screen));
+        driver.release().done();
+    }
+
+    #[test]
+    fn test_batched_flush_next_writes_the_entire_dirty_run() {
+        let config = test_config();
+        let mut expectations = init_success_expectations(registers::CMAL_CA8_BIT);
+        let screen = Screen::new(config.video_mode.geometry().unwrap());
+        for (batch, values) in screen.as_slice().chunks(DISPLAY_BATCH_CELLS).enumerate() {
+            push_batch(
+                &mut expectations,
+                (batch * DISPLAY_BATCH_CELLS) as u16,
+                values,
+                dmm_value(config),
+            );
+        }
+        let mut driver = Max7456Blocking::new(SpiMock::new(&expectations))
+            .init(&mut NoopDelay, config)
+            .unwrap();
+        driver.set_display_write_batching(true);
+
+        assert_eq!(driver.flush_next(&screen).unwrap(), FlushState::Complete);
         assert!(driver.is_synced(&screen));
         driver.release().done();
     }
