@@ -2,8 +2,9 @@
 name = "uf-max7456"
 version = "0.1.0"
 edition = "2024"
-authors = ["Nickolai Novik <nickolainovik@gmail.com>"]
-description = "uf-max7456"
+rust-version = "1.85.1"
+authors = ["Mykola Novik <nickolainovik@gmail.com>"]
+description = "Async and blocking no_std SPI driver for MAX7456 and AT7456E on-screen display chips"
 
 readme = "README.md"
 include = [
@@ -17,7 +18,7 @@ include = [
   "/examples/**/*.rs",
 ]
 
-keywords = ["embedded-hal-driver", "MAX7456", "AT7456E"]
+keywords = ["embedded-hal-driver", "MAX7456", "AT7456E", "osd"]
 categories = [
   "embedded",
   "no-std",
@@ -26,9 +27,10 @@ categories = [
 ]
 
 license = "Apache-2.0"
-homepage = "https://github.com/jettify/uf-max7456"
 repository = "https://github.com/jettify/uf-max7456"
 
+[package.metadata.docs.rs]
+all-features = true
 
 [dependencies]
 embedded-hal = "1.0.0"
