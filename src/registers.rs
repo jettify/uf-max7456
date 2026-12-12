@@ -55,6 +55,7 @@ pub const DMM_INVERT_PIXEL_COLOR: u8 = 0x08;
 
 pub const OSDM_DEFAULT: u8 = 0x1b;
 pub const CMAL_CA8_BIT: u8 = 1 << 6;
+pub const CMM_WRITE_NVR: u8 = 0xa0;
 
 pub const STAT_PAL: u8 = 0x01;
 pub const STAT_NTSC: u8 = 0x02;

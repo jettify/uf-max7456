@@ -88,6 +88,9 @@ pub enum Error<SpiError> {
     NotFound { osdm: u8 },
     ResetTimeout,
     NvrBusyTimeout,
+    NvrBusy,
+    DisplayClearTimeout,
+    GlyphOutOfRange { index: u16, slots: u16 },
     Config(ConfigError),
     Screen(ScreenError),
 }

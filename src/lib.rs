@@ -14,6 +14,7 @@ pub mod screen;
 pub use bus::Configured;
 pub use bus::DeviceType;
 pub use bus::DisplayPosition;
+pub use bus::GLYPH_BYTES;
 pub use bus::InitError;
 pub use bus::Max7456Async;
 pub use bus::Max7456Blocking;

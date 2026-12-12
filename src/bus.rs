@@ -19,6 +19,10 @@ use crate::registers::sanitize_display_byte;
 use crate::screen::{FlushState, Screen};
 
 const NVR_BUSY_POLL_TRIES: u16 = 32;
+const GLYPH_NVR_POLL_INTERVAL_MS: u32 = 1;
+const GLYPH_NVR_POLL_TRIES: u16 = 51;
+const GLYPH_OSD_DISABLE_SETTLE_US: u32 = 30;
+pub const GLYPH_BYTES: usize = 54;
 const DISPLAY_BATCH_CELLS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +30,20 @@ const DISPLAY_BATCH_CELLS: usize = 64;
 pub enum DeviceType {
     Max7456,
     At7456e,
+}
+
+impl DeviceType {
+    fn glyph_address<SpiError>(self, index: u16) -> Result<(u8, u8), Error<SpiError>> {
+        let slots = match self {
+            Self::Max7456 => 256,
+            Self::At7456e => 512,
+        };
+        if index >= slots {
+            return Err(Error::GlyphOutOfRange { index, slots });
+        }
+        let [low, high] = index.to_le_bytes();
+        Ok((low, high * registers::CMAL_CA8_BIT))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,6 +139,7 @@ pub struct Max7456Async<SPI, State = Uninitialized> {
     pub(crate) bus: SPI,
     state: State,
     pending_dmm_restore: Option<u8>,
+    pending_vm0_restore: Option<u8>,
 }
 
 impl<SPI> Max7456Async<SPI, Uninitialized> {
@@ -129,6 +148,7 @@ impl<SPI> Max7456Async<SPI, Uninitialized> {
             bus,
             state: Uninitialized,
             pending_dmm_restore: None,
+            pending_vm0_restore: None,
         }
     }
 }
@@ -179,6 +199,7 @@ pub struct Max7456Blocking<SPI, State = Uninitialized> {
     pub(crate) bus: SPI,
     state: State,
     pending_dmm_restore: Option<u8>,
+    pending_vm0_restore: Option<u8>,
 }
 
 impl<SPI> Max7456Blocking<SPI, Uninitialized> {
@@ -187,6 +208,7 @@ impl<SPI> Max7456Blocking<SPI, Uninitialized> {
             bus,
             state: Uninitialized,
             pending_dmm_restore: None,
+            pending_vm0_restore: None,
         }
     }
 }
@@ -248,7 +270,7 @@ where
         register: u8,
         value: u8,
     ) -> Result<(), Error<SPI::Error>> {
-        self.recover_display_write().await?;
+        self.recover_pending_write().await?;
         self.write_bytes(&[register, value]).await
     }
 
@@ -284,6 +306,25 @@ where
             self.write_end_string().await?;
             self.write_bytes(&[registers::DMM, dmm]).await?;
             self.pending_dmm_restore = None;
+        }
+        Ok(())
+    }
+
+    async fn recover_pending_write(&mut self) -> Result<(), Error<SPI::Error>> {
+        self.recover_display_write().await?;
+        if self.pending_vm0_restore.is_some() {
+            if self.read_status().await?.nvr_busy() {
+                return Err(Error::NvrBusy);
+            }
+            self.restore_vm0().await?;
+        }
+        Ok(())
+    }
+
+    async fn restore_vm0(&mut self) -> Result<(), Error<SPI::Error>> {
+        if let Some(vm0) = self.pending_vm0_restore {
+            self.write_bytes(&[registers::VM0, vm0]).await?;
+            self.pending_vm0_restore = None;
         }
         Ok(())
     }
@@ -370,6 +411,7 @@ where
                         batch_display_writes: false,
                     },
                     pending_dmm_restore: None,
+                    pending_vm0_restore: None,
                 });
             }
         }
@@ -404,6 +446,89 @@ impl<SPI> Max7456Async<SPI, Configured>
 where
     SPI: AsyncSpiDevice,
 {
+    /// Program one 12 × 18 glyph into nonvolatile character memory.
+    ///
+    /// The overlay is disabled while the glyph is written and its previous VM0
+    /// value is restored once character memory is idle. After an interrupted
+    /// write, the next register or display write retries that restoration.
+    pub async fn write_glyph(
+        &mut self,
+        delay: &mut impl AsyncDelayNs,
+        index: u16,
+        data: &[u8; GLYPH_BYTES],
+    ) -> Result<(), Error<SPI::Error>> {
+        let (character, bank) = self.state.runtime.device_type.glyph_address(index)?;
+        self.wait_display_clear_for_glyph(delay).await?;
+        self.finish_glyph_write(delay).await?;
+        let vm0 = self.raw_read_register(registers::VM0).await?;
+        self.pending_vm0_restore = Some(vm0);
+
+        let write = self.program_glyph(delay, vm0, character, bank, data).await;
+        let finish = self.finish_glyph_write(delay).await;
+        write.and(finish)
+    }
+
+    async fn program_glyph(
+        &mut self,
+        delay: &mut impl AsyncDelayNs,
+        vm0: u8,
+        character: u8,
+        bank: u8,
+        data: &[u8; GLYPH_BYTES],
+    ) -> Result<(), Error<SPI::Error>> {
+        self.write_bytes(&[registers::VM0, vm0 & !registers::VM0_OSD_ENABLE])
+            .await?;
+        // AT7456E can take tens of microseconds to disable the overlay.
+        delay.delay_us(GLYPH_OSD_DISABLE_SETTLE_US).await;
+        self.wait_glyph_nvr_idle(delay).await?;
+        self.write_bytes(&[registers::CMAH, character]).await?;
+        for (offset, value) in data.iter().copied().enumerate() {
+            self.write_bytes(&[registers::CMAL, bank | offset as u8])
+                .await?;
+            self.write_bytes(&[registers::CMDI, value]).await?;
+        }
+        self.write_bytes(&[registers::CMM, registers::CMM_WRITE_NVR])
+            .await
+    }
+
+    async fn finish_glyph_write(
+        &mut self,
+        delay: &mut impl AsyncDelayNs,
+    ) -> Result<(), Error<SPI::Error>> {
+        self.wait_glyph_nvr_idle(delay).await?;
+        self.restore_vm0().await
+    }
+
+    async fn wait_glyph_nvr_idle(
+        &mut self,
+        delay: &mut impl AsyncDelayNs,
+    ) -> Result<(), Error<SPI::Error>> {
+        for attempt in 0..GLYPH_NVR_POLL_TRIES {
+            if attempt != 0 {
+                delay.delay_ms(GLYPH_NVR_POLL_INTERVAL_MS).await;
+            }
+            if !self.read_status().await?.nvr_busy() {
+                return Ok(());
+            }
+        }
+        Err(Error::NvrBusyTimeout)
+    }
+
+    async fn wait_display_clear_for_glyph(
+        &mut self,
+        delay: &mut impl AsyncDelayNs,
+    ) -> Result<(), Error<SPI::Error>> {
+        for attempt in 0..GLYPH_NVR_POLL_TRIES {
+            if attempt != 0 {
+                delay.delay_ms(GLYPH_NVR_POLL_INTERVAL_MS).await;
+            }
+            if self.raw_read_register(registers::DMM).await? & registers::DMM_CLEAR_DISPLAY == 0 {
+                return Ok(());
+            }
+        }
+        Err(Error::DisplayClearTimeout)
+    }
+
     pub async fn set_invert(&mut self, invert: bool) -> Result<(), Error<SPI::Error>> {
         let mut state = self.state.runtime;
         state.dmm = toggled_dmm(state.dmm, invert);
@@ -484,7 +609,7 @@ where
         position: DisplayPosition,
         value: u8,
     ) -> Result<(), Error<SPI::Error>> {
-        self.recover_display_write().await?;
+        self.recover_pending_write().await?;
         self.set_display_address(position.index()).await?;
         self.write_bytes(&[registers::DMDI, sanitize_display_byte(value)])
             .await
@@ -512,7 +637,7 @@ where
             return self.write_display_byte(position, *value).await;
         }
 
-        self.recover_display_write().await?;
+        self.recover_pending_write().await?;
         self.enable_display_auto_increment().await?;
         self.set_display_address(position.index()).await?;
         for value in values {
@@ -534,7 +659,7 @@ where
 
         let mut buffer = [registers::END_STRING; DISPLAY_BATCH_CELLS + 1];
         let payload = display_batch_payload(&mut buffer, values);
-        self.recover_display_write().await?;
+        self.recover_pending_write().await?;
         self.set_display_address(position.index()).await?;
         self.enable_display_auto_increment().await?;
         self.write_bytes(payload).await?;
@@ -597,7 +722,7 @@ where
     }
 
     pub fn raw_write_register(&mut self, register: u8, value: u8) -> Result<(), Error<SPI::Error>> {
-        self.recover_display_write()?;
+        self.recover_pending_write()?;
         self.write_bytes(&[register, value])
     }
 
@@ -632,6 +757,25 @@ where
             self.write_end_string()?;
             self.write_bytes(&[registers::DMM, dmm])?;
             self.pending_dmm_restore = None;
+        }
+        Ok(())
+    }
+
+    fn recover_pending_write(&mut self) -> Result<(), Error<SPI::Error>> {
+        self.recover_display_write()?;
+        if self.pending_vm0_restore.is_some() {
+            if self.read_status()?.nvr_busy() {
+                return Err(Error::NvrBusy);
+            }
+            self.restore_vm0()?;
+        }
+        Ok(())
+    }
+
+    fn restore_vm0(&mut self) -> Result<(), Error<SPI::Error>> {
+        if let Some(vm0) = self.pending_vm0_restore {
+            self.write_bytes(&[registers::VM0, vm0])?;
+            self.pending_vm0_restore = None;
         }
         Ok(())
     }
@@ -714,6 +858,7 @@ where
                         batch_display_writes: false,
                     },
                     pending_dmm_restore: None,
+                    pending_vm0_restore: None,
                 });
             }
         }
@@ -746,6 +891,86 @@ impl<SPI> Max7456Blocking<SPI, Configured>
 where
     SPI: BlockingSpiDevice,
 {
+    /// Program one 12 × 18 glyph into nonvolatile character memory.
+    ///
+    /// The overlay is disabled while the glyph is written and its previous VM0
+    /// value is restored once character memory is idle. After an interrupted
+    /// write, the next register or display write retries that restoration.
+    pub fn write_glyph(
+        &mut self,
+        delay: &mut impl BlockingDelayNs,
+        index: u16,
+        data: &[u8; GLYPH_BYTES],
+    ) -> Result<(), Error<SPI::Error>> {
+        let (character, bank) = self.state.runtime.device_type.glyph_address(index)?;
+        self.wait_display_clear_for_glyph(delay)?;
+        self.finish_glyph_write(delay)?;
+        let vm0 = self.raw_read_register(registers::VM0)?;
+        self.pending_vm0_restore = Some(vm0);
+
+        let write = self.program_glyph(delay, vm0, character, bank, data);
+        let finish = self.finish_glyph_write(delay);
+        write.and(finish)
+    }
+
+    fn program_glyph(
+        &mut self,
+        delay: &mut impl BlockingDelayNs,
+        vm0: u8,
+        character: u8,
+        bank: u8,
+        data: &[u8; GLYPH_BYTES],
+    ) -> Result<(), Error<SPI::Error>> {
+        self.write_bytes(&[registers::VM0, vm0 & !registers::VM0_OSD_ENABLE])?;
+        // AT7456E can take tens of microseconds to disable the overlay.
+        delay.delay_us(GLYPH_OSD_DISABLE_SETTLE_US);
+        self.wait_glyph_nvr_idle(delay)?;
+        self.write_bytes(&[registers::CMAH, character])?;
+        for (offset, value) in data.iter().copied().enumerate() {
+            self.write_bytes(&[registers::CMAL, bank | offset as u8])?;
+            self.write_bytes(&[registers::CMDI, value])?;
+        }
+        self.write_bytes(&[registers::CMM, registers::CMM_WRITE_NVR])
+    }
+
+    fn finish_glyph_write(
+        &mut self,
+        delay: &mut impl BlockingDelayNs,
+    ) -> Result<(), Error<SPI::Error>> {
+        self.wait_glyph_nvr_idle(delay)?;
+        self.restore_vm0()
+    }
+
+    fn wait_glyph_nvr_idle(
+        &mut self,
+        delay: &mut impl BlockingDelayNs,
+    ) -> Result<(), Error<SPI::Error>> {
+        for attempt in 0..GLYPH_NVR_POLL_TRIES {
+            if attempt != 0 {
+                delay.delay_ms(GLYPH_NVR_POLL_INTERVAL_MS);
+            }
+            if !self.read_status()?.nvr_busy() {
+                return Ok(());
+            }
+        }
+        Err(Error::NvrBusyTimeout)
+    }
+
+    fn wait_display_clear_for_glyph(
+        &mut self,
+        delay: &mut impl BlockingDelayNs,
+    ) -> Result<(), Error<SPI::Error>> {
+        for attempt in 0..GLYPH_NVR_POLL_TRIES {
+            if attempt != 0 {
+                delay.delay_ms(GLYPH_NVR_POLL_INTERVAL_MS);
+            }
+            if self.raw_read_register(registers::DMM)? & registers::DMM_CLEAR_DISPLAY == 0 {
+                return Ok(());
+            }
+        }
+        Err(Error::DisplayClearTimeout)
+    }
+
     pub fn set_invert(&mut self, invert: bool) -> Result<(), Error<SPI::Error>> {
         let mut state = self.state.runtime;
         state.dmm = toggled_dmm(state.dmm, invert);
@@ -821,7 +1046,7 @@ where
         position: DisplayPosition,
         value: u8,
     ) -> Result<(), Error<SPI::Error>> {
-        self.recover_display_write()?;
+        self.recover_pending_write()?;
         self.set_display_address(position.index())?;
         self.write_bytes(&[registers::DMDI, sanitize_display_byte(value)])
     }
@@ -847,7 +1072,7 @@ where
             return self.write_display_byte(position, *value);
         }
 
-        self.recover_display_write()?;
+        self.recover_pending_write()?;
         self.enable_display_auto_increment()?;
         self.set_display_address(position.index())?;
         for value in values {
@@ -868,7 +1093,7 @@ where
 
         let mut buffer = [registers::END_STRING; DISPLAY_BATCH_CELLS + 1];
         let payload = display_batch_payload(&mut buffer, values);
-        self.recover_display_write()?;
+        self.recover_pending_write()?;
         self.set_display_address(position.index())?;
         self.enable_display_auto_increment()?;
         self.write_bytes(payload)?;
@@ -1230,6 +1455,156 @@ mod test {
         assert_eq!(state.device_type, DeviceType::Max7456);
         let mut spi = driver.release();
         spi.done();
+    }
+
+    #[test]
+    fn test_glyph_upload_waits_for_busy_and_restores_video_mode() {
+        let mut expectations = init_success_expectations(0);
+        let vm0 = registers::VM0_VIDEO_MODE_PAL | registers::VM0_OSD_ENABLE;
+        let pixels = core::array::from_fn(|offset| 255 - offset as u8);
+        push_read(
+            &mut expectations,
+            registers::DMM,
+            registers::DMM_CLEAR_DISPLAY,
+        );
+        push_glyph_program(&mut expectations, vm0, 255, 0, &pixels);
+        push_read(&mut expectations, registers::STAT, registers::STAT_NVR_BUSY);
+        push_read(&mut expectations, registers::STAT, 0);
+        push_write(&mut expectations, registers::VM0, vm0);
+        let mut driver = Max7456Blocking::new(SpiMock::new(&expectations))
+            .init(&mut NoopDelay, test_config())
+            .unwrap();
+        assert_eq!(
+            driver.write_glyph(&mut NoopDelay, 256, &pixels),
+            Err(Error::GlyphOutOfRange {
+                index: 256,
+                slots: 256
+            })
+        );
+        driver.write_glyph(&mut NoopDelay, 255, &pixels).unwrap();
+        driver.release().done();
+    }
+
+    #[futures_test::test]
+    async fn test_glyph_upload_recovers_after_cancellation_in_upper_bank() {
+        use core::future::Future;
+        use core::future::pending;
+        use core::pin::pin;
+        use core::task::Context;
+        use core::task::Waker;
+
+        struct PauseWhileBusy;
+        impl AsyncDelayNs for PauseWhileBusy {
+            async fn delay_ns(&mut self, ns: u32) {
+                if ns == 1_000_000 {
+                    pending::<()>().await;
+                }
+            }
+        }
+
+        let mut expectations = init_success_expectations(registers::CMAL_CA8_BIT);
+        let vm0 = registers::VM0_VIDEO_MODE_PAL | registers::VM0_OSD_ENABLE;
+        let pixels = [0x55; GLYPH_BYTES];
+        push_glyph_program(&mut expectations, vm0, 1, 0x40, &pixels);
+        push_read(&mut expectations, registers::STAT, registers::STAT_NVR_BUSY);
+        push_read(&mut expectations, registers::STAT, registers::STAT_NVR_BUSY);
+        push_read(&mut expectations, registers::STAT, 0);
+        push_write(&mut expectations, registers::VM0, vm0);
+        push_display_byte(&mut expectations, 0, b'A');
+        let mut driver = Max7456Async::new(SpiMock::new(&expectations))
+            .init(&mut AsyncNoopDelay, test_config())
+            .await
+            .unwrap();
+        let mut delay = PauseWhileBusy;
+        {
+            let mut upload = pin!(driver.write_glyph(&mut delay, 257, &pixels));
+            let mut context = Context::from_waker(Waker::noop());
+            assert!(upload.as_mut().poll(&mut context).is_pending());
+        }
+
+        assert_eq!(driver.write_char(0, 0, b'A').await, Err(Error::NvrBusy));
+        driver.write_char(0, 0, b'A').await.unwrap();
+        driver.release().done();
+    }
+
+    #[test]
+    fn test_glyph_upload_display_clear_timeout() {
+        let mut expectations = init_success_expectations(0);
+        for _ in 0..GLYPH_NVR_POLL_TRIES {
+            push_read(
+                &mut expectations,
+                registers::DMM,
+                registers::DMM_CLEAR_DISPLAY,
+            );
+        }
+        let mut driver = Max7456Blocking::new(SpiMock::new(&expectations))
+            .init(&mut NoopDelay, test_config())
+            .unwrap();
+        let pixels = [0_u8; GLYPH_BYTES];
+        assert_eq!(
+            driver.write_glyph(&mut NoopDelay, 0, &pixels),
+            Err(Error::DisplayClearTimeout)
+        );
+        driver.release().done();
+    }
+
+    #[test]
+    fn test_glyph_upload_spi_error_restores_vm0() {
+        #[derive(Debug)]
+        struct FailCmdiWrite {
+            spi: SpiMock<u8>,
+            fail_next: bool,
+        }
+
+        impl embedded_hal::spi::ErrorType for FailCmdiWrite {
+            type Error = embedded_hal::spi::ErrorKind;
+        }
+
+        impl BlockingSpiDevice for FailCmdiWrite {
+            fn transaction(
+                &mut self,
+                operations: &mut [BlockingOperation<'_, u8>],
+            ) -> Result<(), Self::Error> {
+                if self.fail_next
+                    && matches!(operations, [BlockingOperation::Write([registers::CMDI, _])])
+                {
+                    self.fail_next = false;
+                    return Err(embedded_hal::spi::ErrorKind::Other);
+                }
+                BlockingSpiDevice::transaction(&mut self.spi, operations)
+            }
+        }
+
+        let mut expectations = init_success_expectations(0);
+        let vm0 = registers::VM0_VIDEO_MODE_PAL | registers::VM0_OSD_ENABLE;
+        push_read(&mut expectations, registers::DMM, 0);
+        push_read(&mut expectations, registers::STAT, 0);
+        push_read(&mut expectations, registers::VM0, vm0);
+        push_write(
+            &mut expectations,
+            registers::VM0,
+            vm0 & !registers::VM0_OSD_ENABLE,
+        );
+        push_read(&mut expectations, registers::STAT, 0);
+        push_write(&mut expectations, registers::CMAH, 0);
+        push_write(&mut expectations, registers::CMAL, 0);
+        // CMDI write fails here; finish_glyph_write must still poll STAT and restore VM0.
+        push_read(&mut expectations, registers::STAT, 0);
+        push_write(&mut expectations, registers::VM0, vm0);
+
+        let spi = FailCmdiWrite {
+            spi: SpiMock::new(&expectations),
+            fail_next: true,
+        };
+        let mut driver = Max7456Blocking::new(spi)
+            .init(&mut NoopDelay, test_config())
+            .unwrap();
+        let pixels = [0xAA; GLYPH_BYTES];
+        assert_eq!(
+            driver.write_glyph(&mut NoopDelay, 0, &pixels),
+            Err(Error::Spi(embedded_hal::spi::ErrorKind::Other))
+        );
+        driver.release().spi.done();
     }
 
     #[test]
@@ -1913,6 +2288,30 @@ mod test {
             SpiTransaction::write_vec(vec![registers::END_STRING]),
             SpiTransaction::transaction_end(),
         ]);
+    }
+
+    fn push_glyph_program(
+        expectations: &mut Vec<SpiTransaction<u8>>,
+        vm0: u8,
+        character: u8,
+        bank: u8,
+        pixels: &[u8; GLYPH_BYTES],
+    ) {
+        push_read(expectations, registers::DMM, 0);
+        push_read(expectations, registers::STAT, 0);
+        push_read(expectations, registers::VM0, vm0);
+        push_write(
+            expectations,
+            registers::VM0,
+            vm0 & !registers::VM0_OSD_ENABLE,
+        );
+        push_read(expectations, registers::STAT, 0);
+        push_write(expectations, registers::CMAH, character);
+        for (offset, value) in pixels.iter().copied().enumerate() {
+            push_write(expectations, registers::CMAL, bank | offset as u8);
+            push_write(expectations, registers::CMDI, value);
+        }
+        push_write(expectations, registers::CMM, 0xa0);
     }
 
     fn push_display_run(expectations: &mut Vec<SpiTransaction<u8>>, index: u16, values: &[u8]) {
