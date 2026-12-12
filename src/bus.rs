@@ -19,6 +19,7 @@ use crate::registers::sanitize_display_byte;
 use crate::screen::{FlushState, Screen};
 
 const NVR_BUSY_POLL_TRIES: u16 = 32;
+const DISPLAY_CLEAR_POLL_TRIES: u16 = 128;
 const GLYPH_NVR_POLL_INTERVAL_MS: u32 = 1;
 const GLYPH_NVR_POLL_TRIES: u16 = 51;
 const GLYPH_OSD_DISABLE_SETTLE_US: u32 = 30;
@@ -140,6 +141,7 @@ pub struct Max7456Async<SPI, State = Uninitialized> {
     state: State,
     pending_dmm_restore: Option<u8>,
     pending_vm0_restore: Option<u8>,
+    pending_display_clear: bool,
 }
 
 impl<SPI> Max7456Async<SPI, Uninitialized> {
@@ -149,6 +151,7 @@ impl<SPI> Max7456Async<SPI, Uninitialized> {
             state: Uninitialized,
             pending_dmm_restore: None,
             pending_vm0_restore: None,
+            pending_display_clear: false,
         }
     }
 }
@@ -200,6 +203,7 @@ pub struct Max7456Blocking<SPI, State = Uninitialized> {
     state: State,
     pending_dmm_restore: Option<u8>,
     pending_vm0_restore: Option<u8>,
+    pending_display_clear: bool,
 }
 
 impl<SPI> Max7456Blocking<SPI, Uninitialized> {
@@ -209,6 +213,7 @@ impl<SPI> Max7456Blocking<SPI, Uninitialized> {
             state: Uninitialized,
             pending_dmm_restore: None,
             pending_vm0_restore: None,
+            pending_display_clear: false,
         }
     }
 }
@@ -271,6 +276,9 @@ where
         value: u8,
     ) -> Result<(), Error<SPI::Error>> {
         self.recover_pending_write().await?;
+        // A failed or cancelled SPI write may still have started the clear.
+        self.pending_display_clear =
+            register == registers::DMM && value & registers::DMM_CLEAR_DISPLAY != 0;
         self.write_bytes(&[register, value]).await
     }
 
@@ -312,6 +320,7 @@ where
 
     async fn recover_pending_write(&mut self) -> Result<(), Error<SPI::Error>> {
         self.recover_display_write().await?;
+        self.wait_for_pending_display_clear().await?;
         if self.pending_vm0_restore.is_some() {
             if self.read_status().await?.nvr_busy() {
                 return Err(Error::NvrBusy);
@@ -319,6 +328,24 @@ where
             self.restore_vm0().await?;
         }
         Ok(())
+    }
+
+    async fn display_clear_complete(&mut self) -> Result<bool, Error<SPI::Error>> {
+        let dmm = self.raw_read_register(registers::DMM).await?;
+        self.pending_display_clear = dmm & registers::DMM_CLEAR_DISPLAY != 0;
+        Ok(!self.pending_display_clear)
+    }
+
+    async fn wait_for_pending_display_clear(&mut self) -> Result<(), Error<SPI::Error>> {
+        if !self.pending_display_clear {
+            return Ok(());
+        }
+        for _ in 0..DISPLAY_CLEAR_POLL_TRIES {
+            if self.display_clear_complete().await? {
+                return Ok(());
+            }
+        }
+        Err(Error::DisplayClearTimeout)
     }
 
     async fn restore_vm0(&mut self) -> Result<(), Error<SPI::Error>> {
@@ -412,6 +439,7 @@ where
                     },
                     pending_dmm_restore: None,
                     pending_vm0_restore: None,
+                    pending_display_clear: false,
                 });
             }
         }
@@ -522,7 +550,7 @@ where
             if attempt != 0 {
                 delay.delay_ms(GLYPH_NVR_POLL_INTERVAL_MS).await;
             }
-            if self.raw_read_register(registers::DMM).await? & registers::DMM_CLEAR_DISPLAY == 0 {
+            if self.display_clear_complete().await? {
                 return Ok(());
             }
         }
@@ -537,11 +565,17 @@ where
         Ok(())
     }
 
+    /// Clear hardware display memory and wait for the clear bit to reset.
+    ///
+    /// Returns [`Error::DisplayClearTimeout`] if the bit stays set. After a
+    /// timeout, SPI error, or cancellation, the next driver write checks for
+    /// completion before proceeding. Invalidate any previously flushed
+    /// [`Screen`] before flushing it again.
     pub async fn clear_display(&mut self) -> Result<(), Error<SPI::Error>> {
         let dmm = self.state.runtime.dmm;
         self.raw_write_register(registers::DMM, dmm | registers::DMM_CLEAR_DISPLAY)
             .await?;
-        self.restore_dmm().await
+        self.wait_for_pending_display_clear().await
     }
 
     /// Write the next contiguous dirty run, resizing the screen to match the driver if needed.
@@ -723,6 +757,9 @@ where
 
     pub fn raw_write_register(&mut self, register: u8, value: u8) -> Result<(), Error<SPI::Error>> {
         self.recover_pending_write()?;
+        // A failed SPI write may still have started the clear.
+        self.pending_display_clear =
+            register == registers::DMM && value & registers::DMM_CLEAR_DISPLAY != 0;
         self.write_bytes(&[register, value])
     }
 
@@ -763,6 +800,7 @@ where
 
     fn recover_pending_write(&mut self) -> Result<(), Error<SPI::Error>> {
         self.recover_display_write()?;
+        self.wait_for_pending_display_clear()?;
         if self.pending_vm0_restore.is_some() {
             if self.read_status()?.nvr_busy() {
                 return Err(Error::NvrBusy);
@@ -770,6 +808,24 @@ where
             self.restore_vm0()?;
         }
         Ok(())
+    }
+
+    fn display_clear_complete(&mut self) -> Result<bool, Error<SPI::Error>> {
+        let dmm = self.raw_read_register(registers::DMM)?;
+        self.pending_display_clear = dmm & registers::DMM_CLEAR_DISPLAY != 0;
+        Ok(!self.pending_display_clear)
+    }
+
+    fn wait_for_pending_display_clear(&mut self) -> Result<(), Error<SPI::Error>> {
+        if !self.pending_display_clear {
+            return Ok(());
+        }
+        for _ in 0..DISPLAY_CLEAR_POLL_TRIES {
+            if self.display_clear_complete()? {
+                return Ok(());
+            }
+        }
+        Err(Error::DisplayClearTimeout)
     }
 
     fn restore_vm0(&mut self) -> Result<(), Error<SPI::Error>> {
@@ -859,6 +915,7 @@ where
                     },
                     pending_dmm_restore: None,
                     pending_vm0_restore: None,
+                    pending_display_clear: false,
                 });
             }
         }
@@ -964,7 +1021,7 @@ where
             if attempt != 0 {
                 delay.delay_ms(GLYPH_NVR_POLL_INTERVAL_MS);
             }
-            if self.raw_read_register(registers::DMM)? & registers::DMM_CLEAR_DISPLAY == 0 {
+            if self.display_clear_complete()? {
                 return Ok(());
             }
         }
@@ -979,10 +1036,16 @@ where
         Ok(())
     }
 
+    /// Clear hardware display memory and wait for the clear bit to reset.
+    ///
+    /// Returns [`Error::DisplayClearTimeout`] if the bit stays set. After a
+    /// timeout or SPI error, the next driver write checks for completion before
+    /// proceeding. Invalidate any previously flushed [`Screen`] before
+    /// flushing it again.
     pub fn clear_display(&mut self) -> Result<(), Error<SPI::Error>> {
         let dmm = self.state.runtime.dmm;
         self.raw_write_register(registers::DMM, dmm | registers::DMM_CLEAR_DISPLAY)?;
-        self.restore_dmm()
+        self.wait_for_pending_display_clear()
     }
 
     /// Write the next contiguous dirty run, resizing the screen to match the driver if needed.
@@ -1524,6 +1587,47 @@ mod test {
 
         assert_eq!(driver.write_char(0, 0, b'A').await, Err(Error::NvrBusy));
         driver.write_char(0, 0, b'A').await.unwrap();
+        driver.release().done();
+    }
+
+    #[futures_test::test]
+    async fn test_clear_display_waits_for_hardware_before_returning() {
+        let dmm = registers::DMM_INVERT_PIXEL_COLOR;
+        let clear = dmm | registers::DMM_CLEAR_DISPLAY;
+        let mut expectations = init_success_expectations(0);
+        push_write(&mut expectations, registers::DMM, dmm);
+        push_write(&mut expectations, registers::DMM, clear);
+        push_read(&mut expectations, registers::DMM, clear);
+        push_read(&mut expectations, registers::DMM, dmm);
+        push_display_byte(&mut expectations, 0, b'A');
+
+        let mut driver = Max7456Async::new(SpiMock::new(&expectations))
+            .init(&mut AsyncNoopDelay, test_config())
+            .await
+            .unwrap();
+        driver.set_invert(true).await.unwrap();
+        driver.clear_display().await.unwrap();
+        driver.write_char(0, 0, b'A').await.unwrap();
+        driver.release().done();
+    }
+
+    #[test]
+    fn test_display_write_waits_after_clear_display_timeout() {
+        let clear = registers::DMM_CLEAR_DISPLAY;
+        let mut expectations = init_success_expectations(0);
+        push_write(&mut expectations, registers::DMM, clear);
+        for _ in 0..DISPLAY_CLEAR_POLL_TRIES {
+            push_read(&mut expectations, registers::DMM, clear);
+        }
+        push_read(&mut expectations, registers::DMM, clear);
+        push_read(&mut expectations, registers::DMM, 0);
+        push_display_run(&mut expectations, 0, b"AB");
+
+        let mut driver = Max7456Blocking::new(SpiMock::new(&expectations))
+            .init(&mut NoopDelay, test_config())
+            .unwrap();
+        assert_eq!(driver.clear_display(), Err(Error::DisplayClearTimeout));
+        driver.write_text(0, 0, b"AB").unwrap();
         driver.release().done();
     }
 
