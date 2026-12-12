@@ -4,18 +4,16 @@
 #[macro_use]
 mod fmt;
 
+use defmt::Debug2Format;
 use embassy_executor::Spawner;
 use embassy_time::Delay;
 use embassy_time::Timer;
 use embedded_hal_bus::spi::ExclusiveDevice;
 use tbs_lucid_h7_bsp as bsp;
 use uf_max7456::Config;
-use uf_max7456::DeviceType;
-use uf_max7456::Error;
+use uf_max7456::FlushState;
 use uf_max7456::Max7456Async;
 use {defmt_rtt as _, panic_probe as _};
-
-const RETRY_MS: u64 = 1_000;
 
 #[embassy_executor::main]
 async fn main(_spawner: Spawner) {
@@ -31,49 +29,41 @@ async fn main(_spawner: Spawner) {
         bsp::hal::gpio::Level::High,
         bsp::hal::gpio::Speed::Low,
     );
-    let spi = match ExclusiveDevice::new_no_delay(osd.spi, cs) {
-        Ok(spi) => spi,
-        Err(_) => loop {
-            Timer::after_millis(250).await;
-        },
-    };
-    let max7456 = Max7456Async::new(spi);
-    let mut delay = Delay;
-    let config = Config::auto();
+    let Ok(spi) = ExclusiveDevice::new_no_delay(osd.spi, cs);
 
-    match max7456.init(&mut delay, config).await {
-        Ok(mut max7456) => {
-            let state = max7456.state();
-            let name = match state.device_type {
-                DeviceType::At7456e => "At7456e",
-                DeviceType::Max7456 => "Max7456",
-            };
-            info!(
-                "Detected OSD chip: {}, mode={:?}, rows={}, cols={}",
-                name,
-                state.video_mode,
-                state.geometry.rows(),
-                state.geometry.columns()
-            );
-            match max7456.write_text(0, 0, b"uf-max7456").await {
-                Ok(()) => info!("OSD write ok"),
-                Err(_) => info!("OSD write failed"),
+    let config = unwrap!(Config::auto().with_brightness(0, 2));
+    let mut delay = Delay;
+    let mut osd = match Max7456Async::new(spi).init(&mut delay, config).await {
+        Ok(osd) => osd,
+        Err(err) => {
+            error!("OSD init failed: {:?}", Debug2Format(&err.error));
+            loop {
+                Timer::after_secs(1).await;
             }
         }
-        Err(init_err) => {
-            let (_max7456, error) = init_err.into_parts();
-            match error {
-                Error::NotFound { osdm } => info!("OSD chip not detected, OSDM=0x{:02x}", osdm),
-                Error::ResetTimeout => info!("OSD reset timeout"),
-                Error::NvrBusyTimeout => info!("OSD NVR busy timeout"),
-                Error::Spi(_) => info!("OSD SPI transaction failed"),
-                Error::Config(_) => info!("InvalidConfig"),
-                Error::Screen(error) => info!("OSD screen error: {:?}", error),
-            }
-        }
-    }
+    };
+
+    let state = osd.state();
+    info!(
+        "OSD ready: {:?}, mode={:?}, {}x{}",
+        state.device_type,
+        state.video_mode,
+        state.geometry.columns(),
+        state.geometry.rows()
+    );
+
+    let mut screen = osd.screen();
+    unwrap!(screen.write_bytes(0, 0, b"UF-MAX7456"));
+    unwrap!(screen.write_bytes(0, 1, b"HELLO OSD"));
 
     loop {
-        Timer::after_millis(RETRY_MS).await;
+        match osd.flush_chunk(&mut screen, 64).await {
+            Ok(FlushState::Partial) => Timer::after_millis(20).await,
+            Ok(FlushState::Complete | FlushState::NoChange) => Timer::after_secs(1).await,
+            Err(err) => {
+                error!("OSD flush failed: {:?}", Debug2Format(&err));
+                Timer::after_secs(1).await;
+            }
+        }
     }
 }
