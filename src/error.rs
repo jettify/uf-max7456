@@ -1,3 +1,5 @@
+use crate::config::ScreenGeometry;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum ConfigField {
@@ -55,9 +57,24 @@ impl ConfigError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum ScreenError {
-    OutOfBounds { position: u16, len: u16 },
-    InputTooLong { len: usize, max: u16 },
-    InvalidCoordinate { x: u8, y: u8, columns: u8, rows: u8 },
+    OutOfBounds {
+        position: u16,
+        len: u16,
+    },
+    InputTooLong {
+        len: usize,
+        max: u16,
+    },
+    InvalidCoordinate {
+        x: u8,
+        y: u8,
+        columns: u8,
+        rows: u8,
+    },
+    GeometryMismatch {
+        expected: ScreenGeometry,
+        got: ScreenGeometry,
+    },
 }
 
 impl ScreenError {
@@ -76,6 +93,10 @@ impl ScreenError {
             columns,
             rows,
         }
+    }
+
+    pub const fn geometry_mismatch(expected: ScreenGeometry, got: ScreenGeometry) -> Self {
+        Self::GeometryMismatch { expected, got }
     }
 }
 

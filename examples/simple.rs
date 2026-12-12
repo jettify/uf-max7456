@@ -30,7 +30,7 @@ where
 
     screen.write_bytes(0, 0, b"uf-max7456")?;
     screen.write_byte(screen.geometry().columns() - 1, 0, b'!')?;
-    osd.flush(&mut screen).await?;
+    osd.flush(&screen).await?;
 
     Ok(osd)
 }

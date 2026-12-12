@@ -57,7 +57,7 @@ async fn main(_spawner: Spawner) {
     unwrap!(screen.write_bytes(0, 1, b"HELLO OSD"));
 
     loop {
-        match osd.flush_chunk(&mut screen, 64).await {
+        match osd.flush_chunk(&screen, 64).await {
             Ok(FlushState::Partial) => Timer::after_millis(20).await,
             Ok(FlushState::Complete | FlushState::NoChange) => Timer::after_secs(1).await,
             Err(err) => {

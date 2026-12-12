@@ -1,3 +1,4 @@
+use core::fmt;
 use embedded_hal::delay::DelayNs as BlockingDelayNs;
 use embedded_hal::spi::Operation as BlockingOperation;
 use embedded_hal::spi::SpiDevice as BlockingSpiDevice;
@@ -7,6 +8,7 @@ use embedded_hal_async::spi::SpiDevice as AsyncSpiDevice;
 
 use crate::config::BackgroundMode;
 use crate::config::Config;
+use crate::config::MAX_SCREEN_CELLS;
 use crate::config::ScreenGeometry;
 use crate::config::SyncSource;
 use crate::config::VideoMode;
@@ -25,6 +27,8 @@ const GLYPH_NVR_POLL_TRIES: u16 = 51;
 const GLYPH_OSD_DISABLE_SETTLE_US: u32 = 30;
 pub const GLYPH_BYTES: usize = 54;
 const DISPLAY_BATCH_CELLS: usize = 64;
+// Display writes sanitize END_STRING, so it can mark a cell with unknown contents.
+const UNSYNCED: u8 = registers::END_STRING;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -109,10 +113,96 @@ impl Status {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Uninitialized;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Configured {
     runtime: RuntimeState,
     batch_display_writes: bool,
+    shadow: [u8; MAX_SCREEN_CELLS as usize],
+    scan_pos: u16,
+}
+
+impl fmt::Debug for Configured {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Configured")
+            .field("runtime", &self.runtime)
+            .field("batch_display_writes", &self.batch_display_writes)
+            .field("scan_pos", &self.scan_pos)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Configured {
+    fn new(runtime: RuntimeState) -> Self {
+        Self {
+            runtime,
+            batch_display_writes: false,
+            shadow: [UNSYNCED; MAX_SCREEN_CELLS as usize],
+            scan_pos: 0,
+        }
+    }
+
+    fn check_geometry(&self, screen: &Screen) -> Result<(), ScreenError> {
+        let expected = self.runtime.geometry;
+        let got = screen.geometry();
+        if expected != got {
+            return Err(ScreenError::geometry_mismatch(expected, got));
+        }
+        Ok(())
+    }
+
+    fn invalidate_display(&mut self) {
+        self.shadow.fill(UNSYNCED);
+        self.scan_pos = 0;
+    }
+
+    fn is_synced(&self, screen: &Screen) -> bool {
+        self.runtime.geometry == screen.geometry()
+            && self.shadow.get(..screen.as_slice().len()) == Some(screen.as_slice())
+    }
+
+    fn dirty_run<'a>(&self, screen: &'a Screen) -> Option<(usize, &'a [u8])> {
+        let scan_pos = self.scan_pos as usize;
+        let cells = screen.as_slice().iter().zip(&self.shadow).enumerate();
+        let (start, _) = cells
+            .clone()
+            .skip(scan_pos)
+            .chain(cells.take(scan_pos))
+            .find(|(_, (desired, written))| desired != written)?;
+        let desired = screen.as_slice().get(start..)?;
+        let len = desired
+            .iter()
+            .zip(self.shadow.get(start..)?)
+            .take_while(|(desired, written)| desired != written)
+            .count();
+        Some((start, desired.get(..len)?))
+    }
+
+    fn finish_run(&mut self, screen: &Screen, end: usize) -> FlushState {
+        if self.is_synced(screen) {
+            self.scan_pos = 0;
+            FlushState::Complete
+        } else {
+            self.scan_pos = (end % screen.as_slice().len()) as u16;
+            FlushState::Partial
+        }
+    }
+
+    fn shadow_range_mut(&mut self, position: DisplayPosition, len: usize) -> &mut [u8] {
+        let start = position.index() as usize;
+        self.shadow
+            .get_mut(start..start + len)
+            .unwrap_or_else(|| unreachable!("validated display range out of bounds"))
+    }
+
+    fn commit_display_write(&mut self, position: DisplayPosition, values: &[u8]) {
+        for (cell, value) in self
+            .shadow_range_mut(position, values.len())
+            .iter_mut()
+            .zip(values)
+        {
+            *cell = sanitize_display_byte(*value);
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -142,6 +232,9 @@ pub struct Max7456Async<SPI, State = Uninitialized> {
     pending_dmm_restore: Option<u8>,
     pending_vm0_restore: Option<u8>,
     pending_display_clear: bool,
+    // Raw access is available in every typestate. Defer clearing the configured
+    // shadow until the next use, and report it as invalid in the meantime.
+    shadow_invalidated: bool,
 }
 
 impl<SPI> Max7456Async<SPI, Uninitialized> {
@@ -152,12 +245,17 @@ impl<SPI> Max7456Async<SPI, Uninitialized> {
             pending_dmm_restore: None,
             pending_vm0_restore: None,
             pending_display_clear: false,
+            shadow_invalidated: false,
         }
     }
 }
 
 impl<SPI, State> Max7456Async<SPI, State> {
+    /// Borrow the SPI device and invalidate any tracked display contents.
+    ///
+    /// Restore any register settings you change before using the driver's display methods.
     pub fn bus(&mut self) -> &mut SPI {
+        self.shadow_invalidated = true;
         &mut self.bus
     }
 
@@ -195,6 +293,33 @@ impl<SPI> Max7456Async<SPI, Configured> {
     pub fn screen(&self) -> Screen {
         Screen::new(self.geometry())
     }
+
+    /// Return whether the tracked display contents match this screen's geometry and cells.
+    pub fn is_synced(&self, screen: &Screen) -> bool {
+        !self.shadow_invalidated && self.state.is_synced(screen)
+    }
+
+    /// Forget the display contents so the next flush redraws the screen.
+    pub fn invalidate_display(&mut self) {
+        self.state.invalidate_display();
+        self.shadow_invalidated = false;
+    }
+
+    fn prepare_flush(&mut self, screen: &Screen) -> Result<(), ScreenError> {
+        self.state.check_geometry(screen)?;
+        if self.shadow_invalidated {
+            self.invalidate_display();
+        }
+        Ok(())
+    }
+
+    fn begin_display_write(&mut self, position: DisplayPosition, len: usize) {
+        if self.shadow_invalidated {
+            self.invalidate_display();
+        }
+        // The hardware may receive some or all of the data if this write is interrupted.
+        self.state.shadow_range_mut(position, len).fill(UNSYNCED);
+    }
 }
 
 #[derive(Debug)]
@@ -204,6 +329,9 @@ pub struct Max7456Blocking<SPI, State = Uninitialized> {
     pending_dmm_restore: Option<u8>,
     pending_vm0_restore: Option<u8>,
     pending_display_clear: bool,
+    // Raw access is available in every typestate. Defer clearing the configured
+    // shadow until the next use, and report it as invalid in the meantime.
+    shadow_invalidated: bool,
 }
 
 impl<SPI> Max7456Blocking<SPI, Uninitialized> {
@@ -214,12 +342,17 @@ impl<SPI> Max7456Blocking<SPI, Uninitialized> {
             pending_dmm_restore: None,
             pending_vm0_restore: None,
             pending_display_clear: false,
+            shadow_invalidated: false,
         }
     }
 }
 
 impl<SPI, State> Max7456Blocking<SPI, State> {
+    /// Borrow the SPI device and invalidate any tracked display contents.
+    ///
+    /// Restore any register settings you change before using the driver's display methods.
     pub fn bus(&mut self) -> &mut SPI {
+        self.shadow_invalidated = true;
         &mut self.bus
     }
 
@@ -257,6 +390,33 @@ impl<SPI> Max7456Blocking<SPI, Configured> {
     pub fn screen(&self) -> Screen {
         Screen::new(self.geometry())
     }
+
+    /// Return whether the tracked display contents match this screen's geometry and cells.
+    pub fn is_synced(&self, screen: &Screen) -> bool {
+        !self.shadow_invalidated && self.state.is_synced(screen)
+    }
+
+    /// Forget the display contents so the next flush redraws the screen.
+    pub fn invalidate_display(&mut self) {
+        self.state.invalidate_display();
+        self.shadow_invalidated = false;
+    }
+
+    fn prepare_flush(&mut self, screen: &Screen) -> Result<(), ScreenError> {
+        self.state.check_geometry(screen)?;
+        if self.shadow_invalidated {
+            self.invalidate_display();
+        }
+        Ok(())
+    }
+
+    fn begin_display_write(&mut self, position: DisplayPosition, len: usize) {
+        if self.shadow_invalidated {
+            self.invalidate_display();
+        }
+        // The hardware may receive some or all of the data if this write is interrupted.
+        self.state.shadow_range_mut(position, len).fill(UNSYNCED);
+    }
 }
 
 impl<SPI, State> Max7456Async<SPI, State>
@@ -270,6 +430,9 @@ where
         }
     }
 
+    /// Write a register directly. Display data writes, clears, and resets
+    /// invalidate the tracked display contents. Restore any register settings
+    /// you change before using the driver's display methods.
     pub async fn raw_write_register(
         &mut self,
         register: u8,
@@ -279,6 +442,9 @@ where
         // A failed or cancelled SPI write may still have started the clear.
         self.pending_display_clear =
             register == registers::DMM && value & registers::DMM_CLEAR_DISPLAY != 0;
+        self.shadow_invalidated |= self.pending_display_clear
+            || register == registers::DMDI
+            || (register == registers::VM0 && value & registers::VM0_RESET != 0);
         self.write_bytes(&[register, value]).await
     }
 
@@ -433,13 +599,11 @@ where
                 };
                 return Ok(Max7456Async {
                     bus: self.bus,
-                    state: Configured {
-                        runtime: state,
-                        batch_display_writes: false,
-                    },
+                    state: Configured::new(state),
                     pending_dmm_restore: None,
                     pending_vm0_restore: None,
                     pending_display_clear: false,
+                    shadow_invalidated: false,
                 });
             }
         }
@@ -569,8 +733,7 @@ where
     ///
     /// Returns [`Error::DisplayClearTimeout`] if the bit stays set. After a
     /// timeout, SPI error, or cancellation, the next driver write checks for
-    /// completion before proceeding. Invalidate any previously flushed
-    /// [`Screen`] before flushing it again.
+    /// completion before proceeding. The next flush redraws the screen.
     pub async fn clear_display(&mut self) -> Result<(), Error<SPI::Error>> {
         let dmm = self.state.runtime.dmm;
         self.raw_write_register(registers::DMM, dmm | registers::DMM_CLEAR_DISPLAY)
@@ -578,63 +741,63 @@ where
         self.wait_for_pending_display_clear().await
     }
 
-    /// Write the next contiguous dirty run, resizing the screen to match the driver if needed.
-    pub async fn flush_next(
-        &mut self,
-        screen: &mut Screen,
-    ) -> Result<FlushState, Error<SPI::Error>> {
-        let Some((_, values)) = screen.dirty_run(self.geometry()) else {
+    /// Write the next contiguous dirty run.
+    ///
+    /// Returns [`ScreenError::GeometryMismatch`] if the screen geometry differs.
+    pub async fn flush_next(&mut self, screen: &Screen) -> Result<FlushState, Error<SPI::Error>> {
+        self.prepare_flush(screen)?;
+        let Some((start, values)) = self.state.dirty_run(screen) else {
+            self.state.scan_pos = 0;
             return Ok(FlushState::NoChange);
         };
-        let cells = values.len();
-        self.flush_chunk(screen, cells).await
+        self.write_display_run_at(DisplayPosition::from_index(start as u16), values)
+            .await?;
+        Ok(self.state.finish_run(screen, start + values.len()))
     }
 
     /// Write up to `max_cells` dirty cells, including across multiple runs.
     ///
     /// A zero budget performs no SPI writes. It returns [`FlushState::Partial`] if dirty
     /// cells remain, or [`FlushState::NoChange`] if the screen is synchronized.
+    /// Returns [`ScreenError::GeometryMismatch`] if the screen geometry differs.
     pub async fn flush_chunk(
         &mut self,
-        screen: &mut Screen,
+        screen: &Screen,
         max_cells: usize,
     ) -> Result<FlushState, Error<SPI::Error>> {
+        self.prepare_flush(screen)?;
         let mut remaining = max_cells;
         loop {
-            let (state, written) = self.flush_run(screen, remaining).await?;
+            let Some((start, values)) = self.state.dirty_run(screen) else {
+                self.state.scan_pos = 0;
+                return Ok(FlushState::NoChange);
+            };
+            if remaining == 0 {
+                return Ok(FlushState::Partial);
+            }
+            let limit = if self.state.batch_display_writes {
+                remaining.min(DISPLAY_BATCH_CELLS)
+            } else {
+                remaining
+            };
+            let written = values.len().min(limit);
+            let (values, _) = values.split_at(written);
+            self.write_display_run_at(DisplayPosition::from_index(start as u16), values)
+                .await?;
             remaining -= written;
-            if state != FlushState::Partial || remaining == 0 {
+            let state = self.state.finish_run(screen, start + written);
+            if state == FlushState::Complete || remaining == 0 {
                 return Ok(state);
             }
         }
     }
 
-    async fn flush_run(
-        &mut self,
-        screen: &mut Screen,
-        max_cells: usize,
-    ) -> Result<(FlushState, usize), Error<SPI::Error>> {
-        let Some((start, values)) = screen.dirty_run(self.geometry()) else {
-            return Ok((FlushState::NoChange, 0));
-        };
-        if max_cells == 0 {
-            return Ok((FlushState::Partial, 0));
-        }
-        let limit = if self.state.batch_display_writes {
-            max_cells.min(DISPLAY_BATCH_CELLS)
-        } else {
-            max_cells
-        };
-        let written = values.len().min(limit);
-        let (values, _) = values.split_at(written);
-        self.write_display_run_at(DisplayPosition::from_index(start as u16), values)
-            .await?;
-        Ok((screen.commit_run(start, start + written), written))
-    }
-
     /// Write all dirty cells to the display.
-    pub async fn flush(&mut self, screen: &mut Screen) -> Result<(), Error<SPI::Error>> {
-        while matches!(self.flush_next(screen).await?, FlushState::Partial) {}
+    ///
+    /// Returns [`ScreenError::GeometryMismatch`] if the screen geometry differs.
+    pub async fn flush(&mut self, screen: &Screen) -> Result<(), Error<SPI::Error>> {
+        self.flush_chunk(screen, self.geometry().len() as usize)
+            .await?;
         Ok(())
     }
 
@@ -643,10 +806,14 @@ where
         position: DisplayPosition,
         value: u8,
     ) -> Result<(), Error<SPI::Error>> {
+        check_display_range(self.geometry(), position.index(), 1)?;
         self.recover_pending_write().await?;
+        self.begin_display_write(position, 1);
         self.set_display_address(position.index()).await?;
         self.write_bytes(&[registers::DMDI, sanitize_display_byte(value)])
-            .await
+            .await?;
+        self.state.commit_display_write(position, &[value]);
+        Ok(())
     }
 
     pub async fn write_display_run_at(
@@ -672,6 +839,7 @@ where
         }
 
         self.recover_pending_write().await?;
+        self.begin_display_write(position, values.len());
         self.enable_display_auto_increment().await?;
         self.set_display_address(position.index()).await?;
         for value in values {
@@ -679,7 +847,9 @@ where
                 .await?;
         }
         self.write_end_string().await?;
-        self.restore_dmm().await
+        self.restore_dmm().await?;
+        self.state.commit_display_write(position, values);
+        Ok(())
     }
 
     async fn write_display_batch(
@@ -694,10 +864,13 @@ where
         let mut buffer = [registers::END_STRING; DISPLAY_BATCH_CELLS + 1];
         let payload = display_batch_payload(&mut buffer, values);
         self.recover_pending_write().await?;
+        self.begin_display_write(position, values.len());
         self.set_display_address(position.index()).await?;
         self.enable_display_auto_increment().await?;
         self.write_bytes(payload).await?;
-        self.restore_dmm().await
+        self.restore_dmm().await?;
+        self.state.commit_display_write(position, values);
+        Ok(())
     }
 
     pub async fn write_char(&mut self, x: u8, y: u8, value: u8) -> Result<(), Error<SPI::Error>> {
@@ -755,11 +928,17 @@ where
         }
     }
 
+    /// Write a register directly. Display data writes, clears, and resets
+    /// invalidate the tracked display contents. Restore any register settings
+    /// you change before using the driver's display methods.
     pub fn raw_write_register(&mut self, register: u8, value: u8) -> Result<(), Error<SPI::Error>> {
         self.recover_pending_write()?;
         // A failed SPI write may still have started the clear.
         self.pending_display_clear =
             register == registers::DMM && value & registers::DMM_CLEAR_DISPLAY != 0;
+        self.shadow_invalidated |= self.pending_display_clear
+            || register == registers::DMDI
+            || (register == registers::VM0 && value & registers::VM0_RESET != 0);
         self.write_bytes(&[register, value])
     }
 
@@ -909,13 +1088,11 @@ where
                 };
                 return Ok(Max7456Blocking {
                     bus: self.bus,
-                    state: Configured {
-                        runtime: state,
-                        batch_display_writes: false,
-                    },
+                    state: Configured::new(state),
                     pending_dmm_restore: None,
                     pending_vm0_restore: None,
                     pending_display_clear: false,
+                    shadow_invalidated: false,
                 });
             }
         }
@@ -1040,67 +1217,67 @@ where
     ///
     /// Returns [`Error::DisplayClearTimeout`] if the bit stays set. After a
     /// timeout or SPI error, the next driver write checks for completion before
-    /// proceeding. Invalidate any previously flushed [`Screen`] before
-    /// flushing it again.
+    /// proceeding. The next flush redraws the screen.
     pub fn clear_display(&mut self) -> Result<(), Error<SPI::Error>> {
         let dmm = self.state.runtime.dmm;
         self.raw_write_register(registers::DMM, dmm | registers::DMM_CLEAR_DISPLAY)?;
         self.wait_for_pending_display_clear()
     }
 
-    /// Write the next contiguous dirty run, resizing the screen to match the driver if needed.
-    pub fn flush_next(&mut self, screen: &mut Screen) -> Result<FlushState, Error<SPI::Error>> {
-        let Some((_, values)) = screen.dirty_run(self.geometry()) else {
+    /// Write the next contiguous dirty run.
+    ///
+    /// Returns [`ScreenError::GeometryMismatch`] if the screen geometry differs.
+    pub fn flush_next(&mut self, screen: &Screen) -> Result<FlushState, Error<SPI::Error>> {
+        self.prepare_flush(screen)?;
+        let Some((start, values)) = self.state.dirty_run(screen) else {
+            self.state.scan_pos = 0;
             return Ok(FlushState::NoChange);
         };
-        let cells = values.len();
-        self.flush_chunk(screen, cells)
+        self.write_display_run_at(DisplayPosition::from_index(start as u16), values)?;
+        Ok(self.state.finish_run(screen, start + values.len()))
     }
 
     /// Write up to `max_cells` dirty cells, including across multiple runs.
     ///
     /// A zero budget performs no SPI writes. It returns [`FlushState::Partial`] if dirty
     /// cells remain, or [`FlushState::NoChange`] if the screen is synchronized.
+    /// Returns [`ScreenError::GeometryMismatch`] if the screen geometry differs.
     pub fn flush_chunk(
         &mut self,
-        screen: &mut Screen,
+        screen: &Screen,
         max_cells: usize,
     ) -> Result<FlushState, Error<SPI::Error>> {
+        self.prepare_flush(screen)?;
         let mut remaining = max_cells;
         loop {
-            let (state, written) = self.flush_run(screen, remaining)?;
+            let Some((start, values)) = self.state.dirty_run(screen) else {
+                self.state.scan_pos = 0;
+                return Ok(FlushState::NoChange);
+            };
+            if remaining == 0 {
+                return Ok(FlushState::Partial);
+            }
+            let limit = if self.state.batch_display_writes {
+                remaining.min(DISPLAY_BATCH_CELLS)
+            } else {
+                remaining
+            };
+            let written = values.len().min(limit);
+            let (values, _) = values.split_at(written);
+            self.write_display_run_at(DisplayPosition::from_index(start as u16), values)?;
             remaining -= written;
-            if state != FlushState::Partial || remaining == 0 {
+            let state = self.state.finish_run(screen, start + written);
+            if state == FlushState::Complete || remaining == 0 {
                 return Ok(state);
             }
         }
     }
 
-    fn flush_run(
-        &mut self,
-        screen: &mut Screen,
-        max_cells: usize,
-    ) -> Result<(FlushState, usize), Error<SPI::Error>> {
-        let Some((start, values)) = screen.dirty_run(self.geometry()) else {
-            return Ok((FlushState::NoChange, 0));
-        };
-        if max_cells == 0 {
-            return Ok((FlushState::Partial, 0));
-        }
-        let limit = if self.state.batch_display_writes {
-            max_cells.min(DISPLAY_BATCH_CELLS)
-        } else {
-            max_cells
-        };
-        let written = values.len().min(limit);
-        let (values, _) = values.split_at(written);
-        self.write_display_run_at(DisplayPosition::from_index(start as u16), values)?;
-        Ok((screen.commit_run(start, start + written), written))
-    }
-
     /// Write all dirty cells to the display.
-    pub fn flush(&mut self, screen: &mut Screen) -> Result<(), Error<SPI::Error>> {
-        while matches!(self.flush_next(screen)?, FlushState::Partial) {}
+    ///
+    /// Returns [`ScreenError::GeometryMismatch`] if the screen geometry differs.
+    pub fn flush(&mut self, screen: &Screen) -> Result<(), Error<SPI::Error>> {
+        self.flush_chunk(screen, self.geometry().len() as usize)?;
         Ok(())
     }
 
@@ -1109,9 +1286,13 @@ where
         position: DisplayPosition,
         value: u8,
     ) -> Result<(), Error<SPI::Error>> {
+        check_display_range(self.geometry(), position.index(), 1)?;
         self.recover_pending_write()?;
+        self.begin_display_write(position, 1);
         self.set_display_address(position.index())?;
-        self.write_bytes(&[registers::DMDI, sanitize_display_byte(value)])
+        self.write_bytes(&[registers::DMDI, sanitize_display_byte(value)])?;
+        self.state.commit_display_write(position, &[value]);
+        Ok(())
     }
 
     pub fn write_display_run_at(
@@ -1136,13 +1317,16 @@ where
         }
 
         self.recover_pending_write()?;
+        self.begin_display_write(position, values.len());
         self.enable_display_auto_increment()?;
         self.set_display_address(position.index())?;
         for value in values {
             self.write_bytes(&[registers::DMDI, sanitize_display_byte(*value)])?;
         }
         self.write_end_string()?;
-        self.restore_dmm()
+        self.restore_dmm()?;
+        self.state.commit_display_write(position, values);
+        Ok(())
     }
 
     fn write_display_batch(
@@ -1157,10 +1341,13 @@ where
         let mut buffer = [registers::END_STRING; DISPLAY_BATCH_CELLS + 1];
         let payload = display_batch_payload(&mut buffer, values);
         self.recover_pending_write()?;
+        self.begin_display_write(position, values.len());
         self.set_display_address(position.index())?;
         self.enable_display_auto_increment()?;
         self.write_bytes(payload)?;
-        self.restore_dmm()
+        self.restore_dmm()?;
+        self.state.commit_display_write(position, values);
+        Ok(())
     }
 
     pub fn write_char(&mut self, x: u8, y: u8, value: u8) -> Result<(), Error<SPI::Error>> {
@@ -1568,6 +1755,7 @@ mod test {
         let mut expectations = init_success_expectations(registers::CMAL_CA8_BIT);
         let vm0 = registers::VM0_VIDEO_MODE_PAL | registers::VM0_OSD_ENABLE;
         let pixels = [0x55; GLYPH_BYTES];
+        push_display_run(&mut expectations, 0, &[b' '; MAX_SCREEN_CELLS as usize]);
         push_glyph_program(&mut expectations, vm0, 1, 0x40, &pixels);
         push_read(&mut expectations, registers::STAT, registers::STAT_NVR_BUSY);
         push_read(&mut expectations, registers::STAT, registers::STAT_NVR_BUSY);
@@ -1578,6 +1766,8 @@ mod test {
             .init(&mut AsyncNoopDelay, test_config())
             .await
             .unwrap();
+        let screen = driver.screen();
+        driver.flush(&screen).await.unwrap();
         let mut delay = PauseWhileBusy;
         {
             let mut upload = pin!(driver.write_glyph(&mut delay, 257, &pixels));
@@ -1586,6 +1776,7 @@ mod test {
         }
 
         assert_eq!(driver.write_char(0, 0, b'A').await, Err(Error::NvrBusy));
+        assert!(driver.is_synced(&screen));
         driver.write_char(0, 0, b'A').await.unwrap();
         driver.release().done();
     }
@@ -1895,20 +2086,14 @@ mod test {
             .init(&mut NoopDelay, config)
             .unwrap();
         let mut screen = driver.screen();
-        driver.flush(&mut screen).unwrap();
+        driver.flush(&screen).unwrap();
         screen.write_bytes(0, 0, b"AB").unwrap();
         screen.write_byte(10, 0, b'X').unwrap();
 
-        assert_eq!(driver.flush_next(&mut screen).unwrap(), FlushState::Partial);
-        assert_eq!(
-            driver.flush_next(&mut screen).unwrap(),
-            FlushState::Complete
-        );
-        assert_eq!(
-            driver.flush_next(&mut screen).unwrap(),
-            FlushState::NoChange
-        );
-        assert!(screen.is_clean());
+        assert_eq!(driver.flush_next(&screen).unwrap(), FlushState::Partial);
+        assert_eq!(driver.flush_next(&screen).unwrap(), FlushState::Complete);
+        assert_eq!(driver.flush_next(&screen).unwrap(), FlushState::NoChange);
+        assert!(driver.is_synced(&screen));
         driver.release().done();
     }
 
@@ -1924,7 +2109,7 @@ mod test {
         redraw.resize(config.video_mode.geometry().unwrap().len() as usize, b' ');
         push_display_run(&mut expectations, 0, &redraw);
         push_display_byte(&mut expectations, 0, b'Q');
-        push_display_run(&mut expectations, 0, &redraw);
+        push_display_byte(&mut expectations, 0, b'A');
 
         let spi = SpiMock::new(&expectations);
         let mut driver = Max7456Blocking::new(spi)
@@ -1932,14 +2117,22 @@ mod test {
             .unwrap();
         let mut screen = Screen::new(VideoMode::Pal.geometry().unwrap());
         screen.write_bytes(0, 0, &[b'A', 0]).unwrap();
-        driver.flush(&mut screen).unwrap();
-        assert_eq!(screen.geometry(), driver.geometry());
-        assert!(screen.is_clean());
+        let mismatch = Error::Screen(ScreenError::GeometryMismatch {
+            expected: driver.geometry(),
+            got: screen.geometry(),
+        });
+        assert!(!driver.is_synced(&screen));
+        assert_eq!(driver.flush(&screen), Err(mismatch));
+        assert_eq!(driver.flush_next(&screen), Err(mismatch));
+        assert_eq!(driver.flush_chunk(&screen, 0), Err(mismatch));
+        screen.resize(driver.geometry());
+        driver.flush(&screen).unwrap();
+        assert!(driver.is_synced(&screen));
 
         driver.write_char(0, 0, b'Q').unwrap();
-        screen.invalidate();
-        driver.flush(&mut screen).unwrap();
-        assert!(screen.is_clean());
+        assert!(!driver.is_synced(&screen));
+        driver.flush(&screen).unwrap();
+        assert!(driver.is_synced(&screen));
         driver.release().done();
     }
 
@@ -1958,55 +2151,112 @@ mod test {
             .await
             .unwrap();
         let mut screen = driver.screen();
-        driver.flush(&mut screen).await.unwrap();
+        driver.flush(&screen).await.unwrap();
         screen.write_bytes(0, 0, b"AB").unwrap();
         screen.write_byte(10, 0, b'X').unwrap();
 
         assert_eq!(
-            driver.flush_next(&mut screen).await.unwrap(),
+            driver.flush_next(&screen).await.unwrap(),
             FlushState::Partial
         );
         assert_eq!(
-            driver.flush_next(&mut screen).await.unwrap(),
+            driver.flush_next(&screen).await.unwrap(),
             FlushState::Complete
         );
         assert_eq!(
-            driver.flush_next(&mut screen).await.unwrap(),
+            driver.flush_next(&screen).await.unwrap(),
             FlushState::NoChange
         );
-        assert!(screen.is_clean());
+        assert!(driver.is_synced(&screen));
         driver.release().done();
     }
 
     #[futures_test::test]
-    async fn test_flush_async_redraws_after_direct_write() {
-        let config = Config {
-            video_mode: VideoMode::Ntsc,
-            ..test_config()
-        };
-        let mut expectations =
-            init_success_expectations_with_config(registers::CMAL_CA8_BIT, config, None);
-        let mut redraw = vec![b'A', 0];
-        redraw.resize(config.video_mode.geometry().unwrap().len() as usize, b' ');
-        push_display_run(&mut expectations, 0, &redraw);
-        push_display_byte(&mut expectations, 0, b'Q');
-        push_display_run(&mut expectations, 0, &redraw);
+    async fn test_flush_async_tracks_direct_runs_and_switches_screens() {
+        let config = test_config();
+        let mut expectations = init_success_expectations(registers::CMAL_CA8_BIT);
+        let mut initial = vec![b'A', 0];
+        initial.resize(config.video_mode.geometry().unwrap().len() as usize, b' ');
+        push_display_run(&mut expectations, 0, &initial);
+        push_display_run(&mut expectations, 0, b"Q ");
+        push_display_run(&mut expectations, 0, &[b'A', 0]);
+        push_display_run(&mut expectations, 0, b"Q ");
 
-        let spi = SpiMock::new(&expectations);
-        let mut driver = Max7456Async::new(spi)
+        let mut driver = Max7456Async::new(SpiMock::new(&expectations))
             .init(&mut AsyncNoopDelay, config)
             .await
             .unwrap();
-        let mut screen = Screen::new(VideoMode::Pal.geometry().unwrap());
-        screen.write_bytes(0, 0, &[b'A', 0]).unwrap();
-        driver.flush(&mut screen).await.unwrap();
-        assert_eq!(screen.geometry(), driver.geometry());
-        assert!(screen.is_clean());
+        let mut first = driver.screen();
+        first.write_bytes(0, 0, &[b'A', 0]).unwrap();
+        let mut second = driver.screen();
+        second.write_byte(0, 0, b'Q').unwrap();
 
-        driver.write_char(0, 0, b'Q').await.unwrap();
-        screen.invalidate();
-        driver.flush(&mut screen).await.unwrap();
-        assert!(screen.is_clean());
+        driver.flush(&first).await.unwrap();
+        assert!(driver.is_synced(&first));
+
+        driver.write_text(0, 0, &[b'Q', UNSYNCED]).await.unwrap();
+        assert!(!driver.is_synced(&first));
+        assert!(driver.is_synced(&second));
+        driver.flush(&second).await.unwrap();
+
+        driver.flush(&first).await.unwrap();
+        assert!(driver.is_synced(&first));
+        assert!(!driver.is_synced(&second));
+        driver.flush(&second).await.unwrap();
+        assert!(driver.is_synced(&second));
+        driver.release().done();
+    }
+
+    #[test]
+    fn test_clear_and_raw_access_invalidate_display_contents() {
+        let config = test_config();
+        let mut expectations = init_success_expectations(0);
+        let mut frame = [b' '; MAX_SCREEN_CELLS as usize];
+        *frame.first_mut().unwrap() = 0;
+        push_display_run(&mut expectations, 0, &frame);
+        push_write(
+            &mut expectations,
+            registers::DMM,
+            registers::DMM_CLEAR_DISPLAY,
+        );
+        push_read(&mut expectations, registers::DMM, 0);
+        push_display_run(&mut expectations, 0, &frame);
+        push_write(&mut expectations, registers::DMDI, b'X');
+        push_display_run(&mut expectations, 0, &frame);
+        push_display_run(&mut expectations, 0, &frame);
+        push_display_run(&mut expectations, 0, &frame);
+        push_write(&mut expectations, registers::VM0, registers::VM0_RESET);
+
+        let mut driver = Max7456Blocking::new(SpiMock::new(&expectations))
+            .init(&mut NoopDelay, config)
+            .unwrap();
+        let mut screen = driver.screen();
+        screen.write_byte(0, 0, 0).unwrap();
+
+        assert!(!driver.is_synced(&screen));
+        driver.flush(&screen).unwrap();
+        assert!(driver.is_synced(&screen));
+
+        driver.clear_display().unwrap();
+        assert!(!driver.is_synced(&screen));
+        driver.flush(&screen).unwrap();
+
+        driver.raw_write_register(registers::DMDI, b'X').unwrap();
+        assert!(!driver.is_synced(&screen));
+        driver.flush(&screen).unwrap();
+
+        driver.invalidate_display();
+        assert!(!driver.is_synced(&screen));
+        driver.flush(&screen).unwrap();
+
+        let _spi = driver.bus();
+        assert!(!driver.is_synced(&screen));
+        driver.flush(&screen).unwrap();
+
+        driver
+            .raw_write_register(registers::VM0, registers::VM0_RESET)
+            .unwrap();
+        assert!(!driver.is_synced(&screen));
         driver.release().done();
     }
 
@@ -2031,35 +2281,35 @@ mod test {
         let mut screen = driver.screen();
 
         assert_eq!(
-            driver.flush_chunk(&mut screen, 0).await.unwrap(),
+            driver.flush_chunk(&screen, 0).await.unwrap(),
             FlushState::Partial
         );
         for _ in 0..7 {
             assert_eq!(
-                driver.flush_chunk(&mut screen, 64).await.unwrap(),
+                driver.flush_chunk(&screen, 64).await.unwrap(),
                 FlushState::Partial
             );
         }
         assert_eq!(
-            driver.flush_chunk(&mut screen, 64).await.unwrap(),
+            driver.flush_chunk(&screen, 64).await.unwrap(),
             FlushState::Complete
         );
         assert_eq!(
-            driver.flush_chunk(&mut screen, 0).await.unwrap(),
+            driver.flush_chunk(&screen, 0).await.unwrap(),
             FlushState::NoChange
         );
 
         screen.write_byte(0, 0, b'A').unwrap();
         screen.write_bytes(10, 0, b"BC").unwrap();
         assert_eq!(
-            driver.flush_chunk(&mut screen, 2).await.unwrap(),
+            driver.flush_chunk(&screen, 2).await.unwrap(),
             FlushState::Partial
         );
         assert_eq!(
-            driver.flush_chunk(&mut screen, 2).await.unwrap(),
+            driver.flush_chunk(&screen, 2).await.unwrap(),
             FlushState::Complete
         );
-        assert!(screen.is_clean());
+        assert!(driver.is_synced(&screen));
         driver.release().done();
     }
 
@@ -2071,7 +2321,7 @@ mod test {
         push_display_run(&mut expectations, 0, &spaces);
         push_display_byte(&mut expectations, 0, b'A');
         push_display_address(&mut expectations, 10);
-        push_display_byte(&mut expectations, 10, b'X');
+        push_display_byte(&mut expectations, 10, b' ');
 
         let spi = FailDisplayWrite {
             spi: SpiMock::new(&expectations),
@@ -2081,20 +2331,22 @@ mod test {
             .init(&mut NoopDelay, config)
             .unwrap();
         let mut screen = driver.screen();
-        driver.flush(&mut screen).unwrap();
+        driver.flush(&screen).unwrap();
         screen.write_byte(0, 0, b'A').unwrap();
         screen.write_byte(10, 0, b'X').unwrap();
 
         assert_eq!(
-            driver.flush_chunk(&mut screen, 2),
+            driver.flush_chunk(&screen, 2),
             Err(Error::Spi(embedded_hal::spi::ErrorKind::Other))
         );
-        assert!(!screen.is_clean());
+        // Even if drawing reverts the failed cell, its hardware contents are unknown.
+        screen.write_byte(10, 0, b' ').unwrap();
+        assert!(!driver.is_synced(&screen));
         assert_eq!(
-            driver.flush_chunk(&mut screen, 2).unwrap(),
+            driver.flush_chunk(&screen, 2).unwrap(),
             FlushState::Complete
         );
-        assert!(screen.is_clean());
+        assert!(driver.is_synced(&screen));
         driver.release().spi.done();
     }
 
@@ -2158,22 +2410,19 @@ mod test {
         driver.set_display_write_batching(true);
         assert!(driver.display_write_batching());
         let mut screen = driver.screen();
-        driver.flush(&mut screen).unwrap();
+        driver.flush(&screen).unwrap();
         for row in 8..10 {
             screen.write_bytes(0, row, &[b'A'; 30]).unwrap();
         }
         screen.write_bytes(0, 10, b"AAAAXY").unwrap();
 
         assert_eq!(
-            driver.flush_chunk(&mut screen, 66),
+            driver.flush_chunk(&screen, 66),
             Err(Error::Spi(embedded_hal::spi::ErrorKind::Other))
         );
-        assert!(!screen.is_clean());
-        assert_eq!(
-            driver.flush_next(&mut screen).unwrap(),
-            FlushState::Complete
-        );
-        assert!(screen.is_clean());
+        assert!(!driver.is_synced(&screen));
+        assert_eq!(driver.flush_next(&screen).unwrap(), FlushState::Complete);
+        assert!(driver.is_synced(&screen));
         driver.release().spi.done();
     }
 
@@ -2204,20 +2453,20 @@ mod test {
             .await
             .unwrap();
         let mut screen = driver.screen();
-        driver.flush(&mut screen).await.unwrap();
+        driver.flush(&screen).await.unwrap();
         driver.set_display_write_batching(true);
         screen.write_bytes(10, 0, b"XY").unwrap();
 
         {
-            let mut flush = pin!(driver.flush_chunk(&mut screen, 64));
+            let mut flush = pin!(driver.flush_chunk(&screen, 64));
             let mut context = Context::from_waker(Waker::noop());
             assert!(flush.as_mut().poll(&mut context).is_pending());
         }
 
-        assert!(!screen.is_clean());
+        assert!(!driver.is_synced(&screen));
         driver.read_status().await.unwrap();
         assert_eq!(
-            driver.flush_chunk(&mut screen, 64).await.unwrap(),
+            driver.flush_chunk(&screen, 64).await.unwrap(),
             FlushState::Complete
         );
         let mut values = vec![registers::END_STRING; DISPLAY_BATCH_CELLS];
@@ -2285,7 +2534,7 @@ mod test {
         push_write(&mut expectations, registers::DMDI, b'A');
         push_end_string(&mut expectations);
         push_write(&mut expectations, registers::DMM, 0);
-        push_display_run(&mut expectations, 10, b"AX");
+        push_display_run(&mut expectations, 10, b"  ");
 
         let spi = InterruptBatch {
             spi: SpiMock::new(&expectations),
@@ -2296,21 +2545,23 @@ mod test {
             .await
             .unwrap();
         let mut screen = driver.screen();
-        driver.flush(&mut screen).await.unwrap();
+        driver.flush(&screen).await.unwrap();
         screen.write_bytes(10, 0, b"AX").unwrap();
 
         {
-            let mut flush = pin!(driver.flush_next(&mut screen));
+            let mut flush = pin!(driver.flush_next(&screen));
             let mut context = Context::from_waker(Waker::noop());
             assert!(flush.as_mut().poll(&mut context).is_pending());
         }
 
-        assert!(!screen.is_clean());
+        // The first byte reached the chip. Requesting the original frame still needs a write.
+        screen.write_bytes(10, 0, b"  ").unwrap();
+        assert!(!driver.is_synced(&screen));
         assert_eq!(
-            driver.flush_next(&mut screen).await.unwrap(),
+            driver.flush_next(&screen).await.unwrap(),
             FlushState::Complete
         );
-        assert!(screen.is_clean());
+        assert!(driver.is_synced(&screen));
         driver.release().spi.done();
     }
 

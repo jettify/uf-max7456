@@ -57,12 +57,16 @@ where
 
     screen.write_bytes(0, 0, b"uf-max7456")?;
     screen.write_byte(screen.geometry().columns() - 1, 0, b'!')?;
-    osd.flush(&mut screen).await?;
+    osd.flush(&screen).await?;
 
     Ok(osd)
 }
 ```
 
+The driver tracks what it last wrote to the display. Use `osd.is_synced(&screen)`
+to check a frame or `osd.invalidate_display()` to force a redraw after an
+out-of-band display change. If a screen has different geometry, call
+`screen.resize(osd.geometry())` before flushing it.
 
 ## License
 

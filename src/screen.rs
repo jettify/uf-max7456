@@ -3,11 +3,9 @@ use crate::config::ScreenGeometry;
 use crate::error::ScreenError;
 use crate::error::ScreenResult;
 
-use crate::registers::{END_STRING, sanitize_display_byte};
+use crate::registers::sanitize_display_byte;
 
 const SCREEN_BUFFER_LEN: usize = MAX_SCREEN_CELLS as usize;
-// Display writes sanitize END_STRING, so it always marks an unsynced cell.
-const UNSYNCED: u8 = END_STRING;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -24,40 +22,29 @@ pub enum FlushState {
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Screen {
     geometry: ScreenGeometry,
-    active_len: usize,
     buffer: [u8; SCREEN_BUFFER_LEN],
-    synced: [u8; SCREEN_BUFFER_LEN],
-    scan_pos: u16,
 }
 
 impl Screen {
     pub fn new(geometry: ScreenGeometry) -> Self {
-        let active_len = geometry.len() as usize;
-        let mut screen = Self {
+        Self {
             geometry,
-            active_len,
             buffer: [b' '; SCREEN_BUFFER_LEN],
-            synced: [UNSYNCED; SCREEN_BUFFER_LEN],
-            scan_pos: 0,
-        };
-        screen.clear_inactive_tail();
-        screen
+        }
     }
 
     pub fn geometry(&self) -> ScreenGeometry {
         self.geometry
     }
 
+    /// Change the geometry, preserving cells by their linear index.
     pub fn resize(&mut self, geometry: ScreenGeometry) {
-        let old_len = self.active_len;
+        let old_len = self.geometry.len() as usize;
         let new_len = geometry.len() as usize;
-        if new_len > old_len {
-            self.active_range_mut(old_len, new_len).fill(b' ');
+        if new_len < old_len {
+            self.active_range_mut(new_len, old_len).fill(b' ');
         }
         self.geometry = geometry;
-        self.active_len = new_len;
-        self.invalidate();
-        self.clear_inactive_tail();
     }
 
     pub fn clear(&mut self) {
@@ -118,119 +105,13 @@ impl Screen {
     }
 
     pub fn as_slice(&self) -> &[u8] {
-        self.active_slice()
-    }
-
-    pub fn invalidate(&mut self) {
-        self.synced_slice_mut().fill(UNSYNCED);
-        self.scan_pos = 0;
-    }
-
-    pub fn is_clean(&self) -> bool {
-        self.as_slice() == self.synced_slice()
-    }
-
-    pub(crate) fn dirty_run(&mut self, geometry: ScreenGeometry) -> Option<(usize, &[u8])> {
-        if self.geometry != geometry {
-            self.resize(geometry);
-        }
-        if let Some((start, end)) = self.next_dirty_run() {
-            Some((start, self.active_range(start, end)))
-        } else {
-            self.scan_pos = 0;
-            None
-        }
-    }
-
-    fn next_dirty_run(&self) -> Option<(usize, usize)> {
-        let len = self.active_len;
-        if len == 0 {
-            return None;
-        }
-
-        let mut start = None;
-        for step in 0..len {
-            let index = (self.scan_pos as usize + step) % len;
-            if self.buffer.get(index)? != self.synced.get(index)? {
-                start = Some(index);
-                break;
-            }
-        }
-        let start = start?;
-
-        let mut end = start + 1;
-        while end < len && self.buffer.get(end)? != self.synced.get(end)? {
-            end += 1;
-        }
-        Some((start, end))
-    }
-
-    pub(crate) fn commit_run(&mut self, start: usize, end: usize) -> FlushState {
-        let Self { buffer, synced, .. } = self;
-        let buffer = match buffer.get(start..end) {
-            Some(slice) => slice,
-            None => unreachable!("validated commit range out of bounds"),
-        };
-        let synced = match synced.get_mut(start..end) {
-            Some(slice) => slice,
-            None => unreachable!("validated commit range out of bounds"),
-        };
-        synced.copy_from_slice(buffer);
-
-        self.scan_pos = (end % self.active_len) as u16;
-        if self.next_dirty_run().is_some() {
-            FlushState::Partial
-        } else {
-            self.scan_pos = 0;
-            FlushState::Complete
-        }
-    }
-
-    fn clear_inactive_tail(&mut self) {
-        self.active_tail_mut().fill(b' ');
-        self.synced_tail_mut().fill(UNSYNCED);
-    }
-
-    fn synced_slice(&self) -> &[u8] {
-        self.synced
-            .get(..self.active_len)
-            .unwrap_or_else(|| unreachable!("validated geometry range out of bounds"))
-    }
-
-    fn active_slice(&self) -> &[u8] {
         self.buffer
-            .get(..self.active_len)
+            .get(..self.geometry.len() as usize)
             .unwrap_or_else(|| unreachable!("validated geometry range out of bounds"))
     }
 
     fn active_slice_mut(&mut self) -> &mut [u8] {
-        self.buffer
-            .get_mut(..self.active_len)
-            .unwrap_or_else(|| unreachable!("validated geometry range out of bounds"))
-    }
-
-    fn active_tail_mut(&mut self) -> &mut [u8] {
-        self.buffer
-            .get_mut(self.active_len..)
-            .unwrap_or_else(|| unreachable!("validated inactive range out of bounds"))
-    }
-
-    fn synced_slice_mut(&mut self) -> &mut [u8] {
-        self.synced
-            .get_mut(..self.active_len)
-            .unwrap_or_else(|| unreachable!("validated geometry range out of bounds"))
-    }
-
-    fn synced_tail_mut(&mut self) -> &mut [u8] {
-        self.synced
-            .get_mut(self.active_len..)
-            .unwrap_or_else(|| unreachable!("validated inactive range out of bounds"))
-    }
-
-    fn active_range(&self, start: usize, end: usize) -> &[u8] {
-        self.buffer
-            .get(start..end)
-            .unwrap_or_else(|| unreachable!("validated range out of bounds"))
+        self.active_range_mut(0, self.geometry.len() as usize)
     }
 
     fn active_range_mut(&mut self, start: usize, end: usize) -> &mut [u8] {
@@ -250,14 +131,14 @@ impl Screen {
 mod test {
     use super::*;
     use crate::config::VideoMode;
+    use crate::registers::END_STRING;
 
     #[test]
-    fn test_new_screen_is_dirty_and_space_filled() {
+    fn test_new_screen_is_space_filled() {
         let geometry = VideoMode::Pal.geometry().unwrap();
         let screen = Screen::new(geometry);
         assert_eq!(screen.as_slice().first().copied().unwrap(), b' ');
         assert_eq!(screen.as_slice().last().copied().unwrap(), b' ');
-        assert!(!screen.is_clean());
     }
 
     #[test]
@@ -286,55 +167,23 @@ mod test {
     }
 
     #[test]
-    fn test_resize_marks_dirty_and_preserves_overlap() {
-        let mut screen = Screen::new(VideoMode::Pal.geometry().unwrap());
+    fn test_resize_preserves_overlap_and_blanks_new_rows() {
+        let pal = VideoMode::Pal.geometry().unwrap();
+        let ntsc = VideoMode::Ntsc.geometry().unwrap();
+        let mut screen = Screen::new(pal);
         screen.write_byte(0, 0, b'A').unwrap();
-        screen.commit_run(0, screen.active_len);
+        screen.write_byte(0, ntsc.rows(), b'B').unwrap();
 
-        screen.resize(VideoMode::Ntsc.geometry().unwrap());
-
-        assert_eq!(screen.geometry().len(), 390);
-        assert_eq!(screen.as_slice().first().copied().unwrap(), b'A');
-        assert!(!screen.is_clean());
-        assert!(screen.as_slice().iter().all(|value| *value != 0));
-    }
-
-    #[test]
-    fn test_invalidate_marks_dirty() {
-        let geometry = VideoMode::Pal.geometry().unwrap();
-        let mut screen = Screen::new(geometry);
-        screen.commit_run(0, screen.active_len);
-        assert!(screen.is_clean());
-
-        screen.write_byte(0, 0, b'Z').unwrap();
-        assert!(!screen.is_clean());
-
-        screen.commit_run(0, screen.active_len);
-        screen.invalidate();
-        assert!(!screen.is_clean());
-    }
-
-    #[test]
-    fn test_zero_glyph_is_dirty_before_first_flush_and_after_invalidation() {
-        let geometry = ScreenGeometry::new(1, 1).unwrap();
-        let mut screen = Screen::new(geometry);
-        screen.write_byte(0, 0, 0).unwrap();
-
-        assert!(!screen.is_clean());
-        assert_eq!(screen.dirty_run(geometry), Some((0, [0].as_slice())));
-        assert_eq!(screen.commit_run(0, 1), FlushState::Complete);
-        assert!(screen.is_clean());
-
-        screen.invalidate();
-        assert!(!screen.is_clean());
-        assert_eq!(screen.dirty_run(geometry), Some((0, [0].as_slice())));
-    }
-
-    #[test]
-    fn test_ntsc_buffer_len_and_tail_is_inactive() {
-        let screen = Screen::new(VideoMode::Ntsc.geometry().unwrap());
+        screen.resize(ntsc);
         assert_eq!(screen.as_slice().len(), 390);
-        assert_eq!(screen.buffer.last().copied().unwrap(), b' ');
-        assert_eq!(screen.synced.last().copied().unwrap(), END_STRING);
+        assert_eq!(screen.as_slice().first().copied(), Some(b'A'));
+
+        screen.resize(pal);
+        assert_eq!(screen.as_slice().len(), 480);
+        assert_eq!(screen.as_slice().first().copied(), Some(b'A'));
+        assert_eq!(
+            screen.as_slice().get(ntsc.len() as usize).copied(),
+            Some(b' ')
+        );
     }
 }
