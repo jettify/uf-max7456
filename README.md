@@ -33,8 +33,14 @@ uf-max7456 = { version = "0.1", features = ["defmt"] }
 
 ## Usage
 
+Use an async SPI device and delay from your board's HAL. The snippet uses
+`embedded-hal-async = "1.0"` as a direct dependency. Run the same initialization
+and screen update against a simulated device with `cargo run --example simple`.
+
 ```rust
-use uf_max7456::{Config, Configured, Max7456Async};
+use uf_max7456::Config;
+use uf_max7456::Configured;
+use uf_max7456::Max7456Async;
 
 async fn init_osd<SPI, DELAY>(
     spi: SPI,
