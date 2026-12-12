@@ -1,0 +1,13 @@
+[workspace]
+# Publish after merging the release PR, including for the initial release.
+release_always = false
+publish_all_features = true
+
+[changelog]
+commit_preprocessors = [
+  # Replace the issue number with the link.
+  { pattern = "\\(#([0-9]+)\\)", replace = "([#${1}](https://github.com/jettify/uf-max7456/issues/${1}))" },
+]
+
+[[package]]
+name = "uf-max7456"
