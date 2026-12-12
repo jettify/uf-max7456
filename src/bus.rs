@@ -1,4 +1,3 @@
-use core::fmt;
 use embedded_hal::delay::DelayNs as BlockingDelayNs;
 use embedded_hal::spi::Operation as BlockingOperation;
 use embedded_hal::spi::SpiDevice as BlockingSpiDevice;
@@ -10,15 +9,28 @@ use crate::config::BackgroundMode;
 use crate::config::Config;
 use crate::config::MAX_SCREEN_CELLS;
 use crate::config::ScreenGeometry;
-use crate::config::SyncSource;
 use crate::config::VideoMode;
-use crate::error::ConfigError;
-use crate::error::ConfigField;
 use crate::error::Error;
 use crate::error::ScreenError;
 use crate::registers;
 use crate::registers::sanitize_display_byte;
-use crate::screen::{FlushState, Screen};
+use crate::screen::FlushState;
+use crate::screen::Screen;
+
+mod encoding;
+mod state;
+
+use self::encoding::ConfigRegisters;
+use self::encoding::detected_video_mode;
+use self::encoding::display_batch_payload;
+use self::encoding::glyph_address;
+use self::encoding::runtime_state_from_config;
+use self::state::Recovery;
+use self::state::RuntimeUpdate;
+use self::state::check_display_range;
+use self::state::display_position;
+use self::state::display_slice_len;
+use self::state::write_text_position;
 
 const NVR_BUSY_POLL_TRIES: u16 = 32;
 const DISPLAY_CLEAR_POLL_TRIES: u16 = 128;
@@ -27,10 +39,6 @@ const GLYPH_NVR_POLL_TRIES: u16 = 51;
 const GLYPH_OSD_DISABLE_SETTLE_US: u32 = 30;
 pub const GLYPH_BYTES: usize = 54;
 const DISPLAY_BATCH_CELLS: usize = 64;
-// VM0 bit 7 is reserved on MAX7456 and selects external composite sync on AT7456E.
-const MAX7456_VM0_MASK: u8 = 0x7f;
-// Display writes sanitize END_STRING, so it can mark a cell with unknown contents.
-const UNSYNCED: u8 = registers::END_STRING;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -59,11 +67,6 @@ impl DeviceType {
         }
         Ok(())
     }
-}
-
-fn glyph_address(index: u16) -> (u8, u8) {
-    let [low, high] = index.to_le_bytes();
-    (low, high * registers::CMAL_CA8_BIT)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,136 +140,6 @@ pub struct Configured {
     scan_pos: u16,
 }
 
-impl fmt::Debug for Configured {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Configured")
-            .field("runtime", &self.runtime)
-            .field("batch_display_writes", &self.batch_display_writes)
-            .field("scan_pos", &self.scan_pos)
-            .finish_non_exhaustive()
-    }
-}
-
-impl Configured {
-    fn new(config: Config, runtime: RuntimeState) -> Self {
-        Self {
-            config,
-            runtime,
-            batch_display_writes: false,
-            shadow: [UNSYNCED; MAX_SCREEN_CELLS as usize],
-            scan_pos: 0,
-        }
-    }
-
-    fn check_geometry(&self, screen: &Screen) -> Result<(), ScreenError> {
-        let expected = self.runtime.geometry;
-        let got = screen.geometry();
-        if expected != got {
-            return Err(ScreenError::geometry_mismatch(expected, got));
-        }
-        Ok(())
-    }
-
-    fn invalidate_display(&mut self) {
-        self.shadow.fill(UNSYNCED);
-        self.scan_pos = 0;
-    }
-
-    fn is_synced(&self, screen: &Screen) -> bool {
-        self.runtime.geometry == screen.geometry()
-            && self.shadow.get(..screen.as_slice().len()) == Some(screen.as_slice())
-    }
-
-    fn dirty_run<'a>(&self, screen: &'a Screen) -> Option<(usize, &'a [u8])> {
-        let scan_pos = self.scan_pos as usize;
-        let cells = screen.as_slice().iter().zip(&self.shadow).enumerate();
-        let (start, _) = cells
-            .clone()
-            .skip(scan_pos)
-            .chain(cells.take(scan_pos))
-            .find(|(_, (desired, written))| desired != written)?;
-        let desired = screen.as_slice().get(start..)?;
-        let len = desired
-            .iter()
-            .zip(self.shadow.get(start..)?)
-            .take_while(|(desired, written)| desired != written)
-            .count();
-        Some((start, desired.get(..len)?))
-    }
-
-    fn finish_run(&mut self, screen: &Screen, end: usize) -> FlushState {
-        if self.is_synced(screen) {
-            self.scan_pos = 0;
-            FlushState::Complete
-        } else {
-            self.scan_pos = (end % screen.as_slice().len()) as u16;
-            FlushState::Partial
-        }
-    }
-
-    fn shadow_range_mut(&mut self, position: DisplayPosition, len: usize) -> &mut [u8] {
-        let start = position.index() as usize;
-        self.shadow
-            .get_mut(start..start + len)
-            .unwrap_or_else(|| unreachable!("validated display range out of bounds"))
-    }
-
-    fn commit_display_write(&mut self, position: DisplayPosition, values: &[u8]) {
-        for (cell, value) in self
-            .shadow_range_mut(position, values.len())
-            .iter_mut()
-            .zip(values)
-        {
-            *cell = sanitize_display_byte(*value);
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-struct ConfigRegisters {
-    vm0: u8,
-    vm1: u8,
-    dmm: u8,
-    offsets: [(u8, u8); 2],
-    brightness: u8,
-}
-
-impl ConfigRegisters {
-    fn new(config: Config, runtime: RuntimeState) -> Self {
-        Self {
-            vm0: runtime.vm0,
-            vm1: runtime.vm1,
-            dmm: runtime.dmm,
-            offsets: offset_writes(config),
-            brightness: brightness_register(config.black_level, config.white_level),
-        }
-    }
-
-    fn writes(self) -> impl Iterator<Item = (u8, u8)> {
-        [(registers::VM0, self.vm0)]
-            .into_iter()
-            .chain(self.offsets)
-            .chain([(registers::VM1, self.vm1), (registers::DMM, self.dmm)])
-            .chain(brightness_writes(self.brightness))
-    }
-
-    fn stall_checks(self) -> [(u8, u8, u8); 5] {
-        let [(hos, horizontal), (vos, vertical)] = self.offsets;
-        [
-            (registers::RB0, self.brightness, 0x0f),
-            (registers::VM1, self.vm1, 0xff),
-            // Ignore reserved bits and the transient display clear command.
-            (
-                registers::DMM,
-                self.dmm,
-                0x7f & !registers::DMM_CLEAR_DISPLAY_VERT,
-            ),
-            (hos, horizontal, 0x3f),
-            (vos, vertical, 0x1f),
-        ]
-    }
-}
-
 #[derive(Debug)]
 pub struct InitError<Driver, SpiError> {
     pub driver: Driver,
@@ -291,13 +164,7 @@ impl<Driver, SpiError> InitError<Driver, SpiError> {
 pub struct Max7456Async<SPI, State = Uninitialized> {
     pub(crate) bus: SPI,
     state: State,
-    pending_dmm_restore: Option<u8>,
-    pending_vm0_restore: Option<u8>,
-    pending_display_clear: bool,
-    pending_config_restore: Option<ConfigRegisters>,
-    // Raw access is available in every typestate. Defer clearing the configured
-    // shadow until the next use, and report it as invalid in the meantime.
-    shadow_invalidated: bool,
+    recovery: Recovery,
 }
 
 impl<SPI> Max7456Async<SPI, Uninitialized> {
@@ -305,11 +172,7 @@ impl<SPI> Max7456Async<SPI, Uninitialized> {
         Self {
             bus,
             state: Uninitialized,
-            pending_dmm_restore: None,
-            pending_vm0_restore: None,
-            pending_display_clear: false,
-            pending_config_restore: None,
-            shadow_invalidated: false,
+            recovery: Recovery::default(),
         }
     }
 }
@@ -319,7 +182,7 @@ impl<SPI, State> Max7456Async<SPI, State> {
     ///
     /// Restore any register settings you change before using the driver's display methods.
     pub fn bus(&mut self) -> &mut SPI {
-        self.shadow_invalidated = true;
+        self.recovery.invalidate_shadow();
         &mut self.bus
     }
 
@@ -360,23 +223,12 @@ impl<SPI> Max7456Async<SPI, Configured> {
 
     /// Return whether the tracked display contents match this screen's geometry and cells.
     pub fn is_synced(&self, screen: &Screen) -> bool {
-        self.pending_config_restore.is_none()
-            && !self.shadow_invalidated
-            && self.state.is_synced(screen)
+        self.state.is_synced(screen, &self.recovery)
     }
 
     /// Forget the display contents so the next flush redraws the screen.
     pub fn invalidate_display(&mut self) {
-        self.state.invalidate_display();
-        self.shadow_invalidated = false;
-    }
-
-    fn begin_display_write(&mut self, position: DisplayPosition, len: usize) {
-        if self.shadow_invalidated {
-            self.invalidate_display();
-        }
-        // The hardware may receive some or all of the data if this write is interrupted.
-        self.state.shadow_range_mut(position, len).fill(UNSYNCED);
+        self.state.invalidate_display(&mut self.recovery);
     }
 }
 
@@ -384,13 +236,7 @@ impl<SPI> Max7456Async<SPI, Configured> {
 pub struct Max7456Blocking<SPI, State = Uninitialized> {
     pub(crate) bus: SPI,
     state: State,
-    pending_dmm_restore: Option<u8>,
-    pending_vm0_restore: Option<u8>,
-    pending_display_clear: bool,
-    pending_config_restore: Option<ConfigRegisters>,
-    // Raw access is available in every typestate. Defer clearing the configured
-    // shadow until the next use, and report it as invalid in the meantime.
-    shadow_invalidated: bool,
+    recovery: Recovery,
 }
 
 impl<SPI> Max7456Blocking<SPI, Uninitialized> {
@@ -398,11 +244,7 @@ impl<SPI> Max7456Blocking<SPI, Uninitialized> {
         Self {
             bus,
             state: Uninitialized,
-            pending_dmm_restore: None,
-            pending_vm0_restore: None,
-            pending_display_clear: false,
-            pending_config_restore: None,
-            shadow_invalidated: false,
+            recovery: Recovery::default(),
         }
     }
 }
@@ -412,7 +254,7 @@ impl<SPI, State> Max7456Blocking<SPI, State> {
     ///
     /// Restore any register settings you change before using the driver's display methods.
     pub fn bus(&mut self) -> &mut SPI {
-        self.shadow_invalidated = true;
+        self.recovery.invalidate_shadow();
         &mut self.bus
     }
 
@@ -453,23 +295,12 @@ impl<SPI> Max7456Blocking<SPI, Configured> {
 
     /// Return whether the tracked display contents match this screen's geometry and cells.
     pub fn is_synced(&self, screen: &Screen) -> bool {
-        self.pending_config_restore.is_none()
-            && !self.shadow_invalidated
-            && self.state.is_synced(screen)
+        self.state.is_synced(screen, &self.recovery)
     }
 
     /// Forget the display contents so the next flush redraws the screen.
     pub fn invalidate_display(&mut self) {
-        self.state.invalidate_display();
-        self.shadow_invalidated = false;
-    }
-
-    fn begin_display_write(&mut self, position: DisplayPosition, len: usize) {
-        if self.shadow_invalidated {
-            self.invalidate_display();
-        }
-        // The hardware may receive some or all of the data if this write is interrupted.
-        self.state.shadow_range_mut(position, len).fill(UNSYNCED);
+        self.state.invalidate_display(&mut self.recovery);
     }
 }
 
@@ -493,12 +324,7 @@ where
         value: u8,
     ) -> Result<(), Error<SPI::Error>> {
         self.recover_pending_write().await?;
-        // A failed or cancelled SPI write may still have started the clear.
-        self.pending_display_clear =
-            register == registers::DMM && value & registers::DMM_CLEAR_DISPLAY != 0;
-        self.shadow_invalidated |= self.pending_display_clear
-            || register == registers::DMDI
-            || (register == registers::VM0 && value & registers::VM0_RESET != 0);
+        self.recovery.record_raw_write(register, value);
         self.write_bytes(&[register, value]).await
     }
 
@@ -530,10 +356,10 @@ where
     }
 
     async fn recover_display_write(&mut self) -> Result<(), Error<SPI::Error>> {
-        if let Some(dmm) = self.pending_dmm_restore {
+        if let Some(dmm) = self.recovery.dmm_restore {
             self.write_end_string().await?;
             self.write_bytes(&[registers::DMM, dmm]).await?;
-            self.pending_dmm_restore = None;
+            self.recovery.dmm_restore = None;
         }
         Ok(())
     }
@@ -541,7 +367,7 @@ where
     async fn recover_pending_write(&mut self) -> Result<(), Error<SPI::Error>> {
         self.recover_display_write().await?;
         self.wait_for_pending_display_clear().await?;
-        if self.pending_vm0_restore.is_some() {
+        if self.recovery.vm0_restore.is_some() {
             if self.read_status().await?.nvr_busy() {
                 return Err(Error::NvrBusy);
             }
@@ -561,9 +387,9 @@ where
     }
 
     async fn restore_config(&mut self) -> Result<(), Error<SPI::Error>> {
-        if let Some(registers) = self.pending_config_restore {
+        if let Some(registers) = self.recovery.config_restore {
             self.write_registers(registers.writes()).await?;
-            self.pending_config_restore = None;
+            self.recovery.config_restore = None;
         }
         Ok(())
     }
@@ -579,12 +405,11 @@ where
 
     async fn display_clear_complete(&mut self) -> Result<bool, Error<SPI::Error>> {
         let dmm = self.raw_read_register(registers::DMM).await?;
-        self.pending_display_clear = dmm & registers::DMM_CLEAR_DISPLAY != 0;
-        Ok(!self.pending_display_clear)
+        Ok(self.recovery.display_clear_complete(dmm))
     }
 
     async fn wait_for_pending_display_clear(&mut self) -> Result<(), Error<SPI::Error>> {
-        if !self.pending_display_clear {
+        if !self.recovery.display_clear_pending {
             return Ok(());
         }
         for _ in 0..DISPLAY_CLEAR_POLL_TRIES {
@@ -596,9 +421,9 @@ where
     }
 
     async fn restore_vm0(&mut self) -> Result<(), Error<SPI::Error>> {
-        if let Some(vm0) = self.pending_vm0_restore {
+        if let Some(vm0) = self.recovery.vm0_restore {
             self.write_bytes(&[registers::VM0, vm0]).await?;
-            self.pending_vm0_restore = None;
+            self.recovery.vm0_restore = None;
         }
         Ok(())
     }
@@ -689,11 +514,7 @@ where
         Ok(Max7456Async {
             bus: self.bus,
             state: Configured::new(config, state),
-            pending_dmm_restore: None,
-            pending_vm0_restore: None,
-            pending_display_clear: false,
-            pending_config_restore: None,
-            shadow_invalidated: false,
+            recovery: Recovery::default(),
         })
     }
 }
@@ -741,7 +562,7 @@ where
         self.finish_glyph_write(delay).await?;
         self.restore_config().await?;
         let vm0 = self.raw_read_register(registers::VM0).await?;
-        self.pending_vm0_restore = Some(vm0);
+        self.recovery.vm0_restore = Some(vm0);
 
         let write = self.program_glyphs(delay, vm0, start, glyphs).await;
         if matches!(write, Err(Error::NvrBusyTimeout)) {
@@ -835,19 +656,18 @@ where
         delay: &mut impl AsyncDelayNs,
     ) -> Result<bool, Error<SPI::Error>> {
         let config = self.state.config;
-        let expected = ConfigRegisters::new(config, self.state.runtime);
+        let expected = self.state.config_registers();
         // raw_read_register sends the terminator as part of any tracked DMM recovery.
-        if self.pending_dmm_restore.is_none() {
+        if self.recovery.dmm_restore.is_none() {
             self.write_end_string().await?;
         }
         let vm0 = self.raw_read_register(registers::VM0).await?;
-        let vm0_matches = vm0_matches(self.state.runtime.device_type, vm0, expected.vm0);
-        // NTSC with the overlay disabled can have the same VM0 as a reset chip.
-        if self.pending_config_restore.is_none()
-            && vm0_matches
-            && (expected.vm0 != 0 || self.stall_registers_match(expected).await?)
+        if self.recovery.config_restore.is_none()
+            && expected.vm0_matches(self.state.runtime.device_type, vm0)
+            && (!expected.needs_secondary_stall_checks()
+                || self.stall_registers_match(expected).await?)
         {
-            if self.pending_vm0_restore.is_some() {
+            if self.recovery.vm0_restore.is_some() {
                 self.finish_glyph_write(delay).await?;
             }
             return Ok(false);
@@ -862,8 +682,8 @@ where
         }
         self.wait_display_clear(delay).await?;
         self.wait_glyph_nvr_idle(delay).await?;
-        self.pending_config_restore = Some(expected);
-        self.pending_vm0_restore = None;
+        self.recovery.config_restore = Some(expected);
+        self.recovery.vm0_restore = None;
         self.restore_config().await?;
         Ok(true)
     }
@@ -872,8 +692,9 @@ where
         &mut self,
         expected: ConfigRegisters,
     ) -> Result<bool, Error<SPI::Error>> {
-        for (register, value, mask) in expected.stall_checks() {
-            if self.raw_read_register(register).await? & mask != value {
+        for check in expected.stall_checks() {
+            let observed = self.raw_read_register(check.register).await?;
+            if !check.matches(observed) {
                 return Ok(false);
             }
         }
@@ -900,36 +721,24 @@ where
         &mut self,
         mode: VideoMode,
     ) -> Result<Option<VideoMode>, Error<SPI::Error>> {
-        let active = self.state.runtime.video_mode;
-        let resolved = match mode {
-            VideoMode::Auto => detected_video_mode(self.read_status().await?).unwrap_or(active),
-            mode => mode,
+        let status = if mode == VideoMode::Auto {
+            Some(self.read_status().await?)
+        } else {
+            None
         };
-        if resolved == active {
+        let Some(update) = self.state.plan_video_mode(mode, status)? else {
             self.state.config.video_mode = mode;
             return Ok(None);
-        }
-
-        let config = Config {
-            video_mode: mode,
-            ..self.state.config
         };
-        let state = runtime_state_from_config(self.state.runtime.device_type, config, resolved)?;
-        self.write_runtime_registers([(registers::VM0, state.vm0)])
-            .await?;
-        self.state.config = config;
-        self.state.runtime = state;
-        self.invalidate_display();
+        let resolved = update.runtime.video_mode;
+        self.apply_runtime_update(update).await?;
         Ok(Some(resolved))
     }
 
     /// Set the black and white levels (both 0–3) for all display rows.
     pub async fn set_brightness(&mut self, black: u8, white: u8) -> Result<(), Error<SPI::Error>> {
-        let config = self.state.config.with_brightness(black, white)?;
-        self.write_runtime_registers(brightness_writes(brightness_register(black, white)))
-            .await?;
-        self.state.config = config;
-        Ok(())
+        let update = self.state.plan_brightness(black, white)?;
+        self.apply_runtime_update(update).await
     }
 
     /// Set the horizontal and vertical offsets using the same units as [`Config::with_offsets`].
@@ -938,10 +747,8 @@ where
         horizontal: i8,
         vertical: i8,
     ) -> Result<(), Error<SPI::Error>> {
-        let config = self.state.config.with_offsets(horizontal, vertical)?;
-        self.write_runtime_registers(offset_writes(config)).await?;
-        self.state.config = config;
-        Ok(())
+        let update = self.state.plan_offsets(horizontal, vertical)?;
+        self.apply_runtime_update(update).await
     }
 
     /// Set the background mode and gray level (0–7).
@@ -952,52 +759,32 @@ where
         mode: BackgroundMode,
         gray: u8,
     ) -> Result<(), Error<SPI::Error>> {
-        let config = Config {
-            background_mode: mode,
-            ..self.state.config.with_gray_background(gray)?
-        };
-        let vm1 = vm1_value(config);
-        self.write_runtime_registers([(registers::VM1, vm1)])
-            .await?;
-        self.state.config = config;
-        self.state.runtime.vm1 = vm1;
-        Ok(())
+        let update = self.state.plan_background(mode, gray)?;
+        self.apply_runtime_update(update).await
     }
 
     /// Enable or hide the overlay without clearing the display cells.
     pub async fn set_osd_enabled(&mut self, enabled: bool) -> Result<(), Error<SPI::Error>> {
-        let config = self.state.config.with_osd_enabled(enabled);
-        let vm0 = vm0_value(config, self.state.runtime.video_mode);
-        self.write_runtime_registers([(registers::VM0, vm0)])
-            .await?;
-        self.state.config = config;
-        self.state.runtime.vm0 = vm0;
-        Ok(())
+        let update = self.state.plan_osd_enabled(enabled);
+        self.apply_runtime_update(update).await
     }
 
     pub async fn set_invert(&mut self, invert: bool) -> Result<(), Error<SPI::Error>> {
-        let config = self.state.config.with_invert(invert);
-        let dmm = dmm_value(config);
-        self.write_runtime_registers([(registers::DMM, dmm)])
-            .await?;
-        if self.state.runtime.dmm != dmm {
-            self.invalidate_display();
-        }
-        self.state.config = config;
-        self.state.runtime.dmm = dmm;
-        Ok(())
+        let update = self.state.plan_invert(invert);
+        self.apply_runtime_update(update).await
     }
 
-    async fn write_runtime_registers(
+    async fn apply_runtime_update(
         &mut self,
-        writes: impl IntoIterator<Item = (u8, u8)>,
+        update: RuntimeUpdate<impl IntoIterator<Item = (u8, u8)>>,
     ) -> Result<(), Error<SPI::Error>> {
         self.recover_pending_write().await?;
         // Restore the last committed configuration if SPI fails or the write is cancelled.
-        self.pending_config_restore =
-            Some(ConfigRegisters::new(self.state.config, self.state.runtime));
-        self.write_registers(writes).await?;
-        self.pending_config_restore = None;
+        self.recovery.config_restore = Some(self.state.config_registers());
+        self.write_registers(update.writes).await?;
+        self.recovery.config_restore = None;
+        self.state
+            .commit_runtime_settings(update.config, update.runtime, &mut self.recovery);
         Ok(())
     }
 
@@ -1015,12 +802,10 @@ where
 
     async fn prepare_flush(&mut self, screen: &Screen) -> Result<(), Error<SPI::Error>> {
         self.state.check_geometry(screen)?;
-        if self.pending_config_restore.is_some() {
+        if self.recovery.config_restore.is_some() {
             self.recover_pending_write().await?;
         }
-        if self.shadow_invalidated {
-            self.invalidate_display();
-        }
+        self.state.apply_shadow_invalidation(&mut self.recovery);
         Ok(())
     }
 
@@ -1029,13 +814,11 @@ where
     /// Returns [`ScreenError::GeometryMismatch`] if the screen geometry differs.
     pub async fn flush_next(&mut self, screen: &Screen) -> Result<FlushState, Error<SPI::Error>> {
         self.prepare_flush(screen).await?;
-        let Some((start, values)) = self.state.dirty_run(screen) else {
-            self.state.scan_pos = 0;
+        let Some(run) = self.state.next_dirty_run(screen) else {
             return Ok(FlushState::NoChange);
         };
-        self.write_display_run_at(DisplayPosition::from_index(start as u16), values)
-            .await?;
-        Ok(self.state.finish_run(screen, start + values.len()))
+        self.write_display_run_at(run.position, run.values).await?;
+        Ok(self.state.finish_run(screen, run))
     }
 
     /// Write up to `max_cells` dirty cells, including across multiple runs.
@@ -1050,31 +833,17 @@ where
         max_cells: usize,
     ) -> Result<FlushState, Error<SPI::Error>> {
         if max_cells == 0 {
-            self.state.check_geometry(screen)?;
-            return Ok(if self.is_synced(screen) {
-                FlushState::NoChange
-            } else {
-                FlushState::Partial
-            });
+            return Ok(self.state.flush_status(screen, &self.recovery)?);
         }
         self.prepare_flush(screen).await?;
         let mut remaining = max_cells;
         loop {
-            let Some((start, values)) = self.state.dirty_run(screen) else {
-                self.state.scan_pos = 0;
+            let Some(run) = self.state.next_chunk_run(screen, remaining) else {
                 return Ok(FlushState::NoChange);
             };
-            let limit = if self.state.batch_display_writes {
-                remaining.min(DISPLAY_BATCH_CELLS)
-            } else {
-                remaining
-            };
-            let written = values.len().min(limit);
-            let (values, _) = values.split_at(written);
-            self.write_display_run_at(DisplayPosition::from_index(start as u16), values)
-                .await?;
-            remaining -= written;
-            let state = self.state.finish_run(screen, start + written);
+            self.write_display_run_at(run.position, run.values).await?;
+            remaining -= run.values.len();
+            let state = self.state.finish_run(screen, run);
             if state == FlushState::Complete || remaining == 0 {
                 return Ok(state);
             }
@@ -1097,7 +866,8 @@ where
     ) -> Result<(), Error<SPI::Error>> {
         check_display_range(self.geometry(), position.index(), 1)?;
         self.recover_pending_write().await?;
-        self.begin_display_write(position, 1);
+        self.state
+            .begin_display_write(&mut self.recovery, position, 1);
         self.set_display_address(position.index()).await?;
         self.write_bytes(&[registers::DMDI, sanitize_display_byte(value)])
             .await?;
@@ -1128,7 +898,8 @@ where
         }
 
         self.recover_pending_write().await?;
-        self.begin_display_write(position, values.len());
+        self.state
+            .begin_display_write(&mut self.recovery, position, values.len());
         self.enable_display_auto_increment().await?;
         self.set_display_address(position.index()).await?;
         for value in values {
@@ -1153,7 +924,8 @@ where
         let mut buffer = [registers::END_STRING; DISPLAY_BATCH_CELLS + 1];
         let payload = display_batch_payload(&mut buffer, values);
         self.recover_pending_write().await?;
-        self.begin_display_write(position, values.len());
+        self.state
+            .begin_display_write(&mut self.recovery, position, values.len());
         self.set_display_address(position.index()).await?;
         self.enable_display_auto_increment().await?;
         self.write_bytes(payload).await?;
@@ -1193,7 +965,7 @@ where
     async fn enable_display_auto_increment(&mut self) -> Result<(), Error<SPI::Error>> {
         let dmm = self.state.runtime.dmm;
         // Record the restore before I/O so a failed write or dropped future can recover.
-        self.pending_dmm_restore = Some(dmm);
+        self.recovery.dmm_restore = Some(dmm);
         self.write_bytes(&[registers::DMM, dmm | registers::DMM_AUTO_INCREMENT])
             .await
     }
@@ -1201,7 +973,7 @@ where
     async fn restore_dmm(&mut self) -> Result<(), Error<SPI::Error>> {
         self.write_bytes(&[registers::DMM, self.state.runtime.dmm])
             .await?;
-        self.pending_dmm_restore = None;
+        self.recovery.dmm_restore = None;
         Ok(())
     }
 }
@@ -1222,12 +994,7 @@ where
     /// you change before using the driver's display methods.
     pub fn raw_write_register(&mut self, register: u8, value: u8) -> Result<(), Error<SPI::Error>> {
         self.recover_pending_write()?;
-        // A failed SPI write may still have started the clear.
-        self.pending_display_clear =
-            register == registers::DMM && value & registers::DMM_CLEAR_DISPLAY != 0;
-        self.shadow_invalidated |= self.pending_display_clear
-            || register == registers::DMDI
-            || (register == registers::VM0 && value & registers::VM0_RESET != 0);
+        self.recovery.record_raw_write(register, value);
         self.write_bytes(&[register, value])
     }
 
@@ -1258,10 +1025,10 @@ where
     }
 
     fn recover_display_write(&mut self) -> Result<(), Error<SPI::Error>> {
-        if let Some(dmm) = self.pending_dmm_restore {
+        if let Some(dmm) = self.recovery.dmm_restore {
             self.write_end_string()?;
             self.write_bytes(&[registers::DMM, dmm])?;
-            self.pending_dmm_restore = None;
+            self.recovery.dmm_restore = None;
         }
         Ok(())
     }
@@ -1269,7 +1036,7 @@ where
     fn recover_pending_write(&mut self) -> Result<(), Error<SPI::Error>> {
         self.recover_display_write()?;
         self.wait_for_pending_display_clear()?;
-        if self.pending_vm0_restore.is_some() {
+        if self.recovery.vm0_restore.is_some() {
             if self.read_status()?.nvr_busy() {
                 return Err(Error::NvrBusy);
             }
@@ -1289,9 +1056,9 @@ where
     }
 
     fn restore_config(&mut self) -> Result<(), Error<SPI::Error>> {
-        if let Some(registers) = self.pending_config_restore {
+        if let Some(registers) = self.recovery.config_restore {
             self.write_registers(registers.writes())?;
-            self.pending_config_restore = None;
+            self.recovery.config_restore = None;
         }
         Ok(())
     }
@@ -1307,12 +1074,11 @@ where
 
     fn display_clear_complete(&mut self) -> Result<bool, Error<SPI::Error>> {
         let dmm = self.raw_read_register(registers::DMM)?;
-        self.pending_display_clear = dmm & registers::DMM_CLEAR_DISPLAY != 0;
-        Ok(!self.pending_display_clear)
+        Ok(self.recovery.display_clear_complete(dmm))
     }
 
     fn wait_for_pending_display_clear(&mut self) -> Result<(), Error<SPI::Error>> {
-        if !self.pending_display_clear {
+        if !self.recovery.display_clear_pending {
             return Ok(());
         }
         for _ in 0..DISPLAY_CLEAR_POLL_TRIES {
@@ -1324,9 +1090,9 @@ where
     }
 
     fn restore_vm0(&mut self) -> Result<(), Error<SPI::Error>> {
-        if let Some(vm0) = self.pending_vm0_restore {
+        if let Some(vm0) = self.recovery.vm0_restore {
             self.write_bytes(&[registers::VM0, vm0])?;
-            self.pending_vm0_restore = None;
+            self.recovery.vm0_restore = None;
         }
         Ok(())
     }
@@ -1409,11 +1175,7 @@ where
         Ok(Max7456Blocking {
             bus: self.bus,
             state: Configured::new(config, state),
-            pending_dmm_restore: None,
-            pending_vm0_restore: None,
-            pending_display_clear: false,
-            pending_config_restore: None,
-            shadow_invalidated: false,
+            recovery: Recovery::default(),
         })
     }
 }
@@ -1459,7 +1221,7 @@ where
         self.finish_glyph_write(delay)?;
         self.restore_config()?;
         let vm0 = self.raw_read_register(registers::VM0)?;
-        self.pending_vm0_restore = Some(vm0);
+        self.recovery.vm0_restore = Some(vm0);
 
         let write = self.program_glyphs(delay, vm0, start, glyphs);
         if matches!(write, Err(Error::NvrBusyTimeout)) {
@@ -1550,19 +1312,17 @@ where
         delay: &mut impl BlockingDelayNs,
     ) -> Result<bool, Error<SPI::Error>> {
         let config = self.state.config;
-        let expected = ConfigRegisters::new(config, self.state.runtime);
+        let expected = self.state.config_registers();
         // raw_read_register sends the terminator as part of any tracked DMM recovery.
-        if self.pending_dmm_restore.is_none() {
+        if self.recovery.dmm_restore.is_none() {
             self.write_end_string()?;
         }
         let vm0 = self.raw_read_register(registers::VM0)?;
-        let vm0_matches = vm0_matches(self.state.runtime.device_type, vm0, expected.vm0);
-        // NTSC with the overlay disabled can have the same VM0 as a reset chip.
-        if self.pending_config_restore.is_none()
-            && vm0_matches
-            && (expected.vm0 != 0 || self.stall_registers_match(expected)?)
+        if self.recovery.config_restore.is_none()
+            && expected.vm0_matches(self.state.runtime.device_type, vm0)
+            && (!expected.needs_secondary_stall_checks() || self.stall_registers_match(expected)?)
         {
-            if self.pending_vm0_restore.is_some() {
+            if self.recovery.vm0_restore.is_some() {
                 self.finish_glyph_write(delay)?;
             }
             return Ok(false);
@@ -1577,8 +1337,8 @@ where
         }
         self.wait_display_clear(delay)?;
         self.wait_glyph_nvr_idle(delay)?;
-        self.pending_config_restore = Some(expected);
-        self.pending_vm0_restore = None;
+        self.recovery.config_restore = Some(expected);
+        self.recovery.vm0_restore = None;
         self.restore_config()?;
         Ok(true)
     }
@@ -1587,8 +1347,9 @@ where
         &mut self,
         expected: ConfigRegisters,
     ) -> Result<bool, Error<SPI::Error>> {
-        for (register, value, mask) in expected.stall_checks() {
-            if self.raw_read_register(register)? & mask != value {
+        for check in expected.stall_checks() {
+            let observed = self.raw_read_register(check.register)?;
+            if !check.matches(observed) {
                 return Ok(false);
             }
         }
@@ -1615,42 +1376,30 @@ where
         &mut self,
         mode: VideoMode,
     ) -> Result<Option<VideoMode>, Error<SPI::Error>> {
-        let active = self.state.runtime.video_mode;
-        let resolved = match mode {
-            VideoMode::Auto => detected_video_mode(self.read_status()?).unwrap_or(active),
-            mode => mode,
+        let status = if mode == VideoMode::Auto {
+            Some(self.read_status()?)
+        } else {
+            None
         };
-        if resolved == active {
+        let Some(update) = self.state.plan_video_mode(mode, status)? else {
             self.state.config.video_mode = mode;
             return Ok(None);
-        }
-
-        let config = Config {
-            video_mode: mode,
-            ..self.state.config
         };
-        let state = runtime_state_from_config(self.state.runtime.device_type, config, resolved)?;
-        self.write_runtime_registers([(registers::VM0, state.vm0)])?;
-        self.state.config = config;
-        self.state.runtime = state;
-        self.invalidate_display();
+        let resolved = update.runtime.video_mode;
+        self.apply_runtime_update(update)?;
         Ok(Some(resolved))
     }
 
     /// Set the black and white levels (both 0–3) for all display rows.
     pub fn set_brightness(&mut self, black: u8, white: u8) -> Result<(), Error<SPI::Error>> {
-        let config = self.state.config.with_brightness(black, white)?;
-        self.write_runtime_registers(brightness_writes(brightness_register(black, white)))?;
-        self.state.config = config;
-        Ok(())
+        let update = self.state.plan_brightness(black, white)?;
+        self.apply_runtime_update(update)
     }
 
     /// Set the horizontal and vertical offsets using the same units as [`Config::with_offsets`].
     pub fn set_offsets(&mut self, horizontal: i8, vertical: i8) -> Result<(), Error<SPI::Error>> {
-        let config = self.state.config.with_offsets(horizontal, vertical)?;
-        self.write_runtime_registers(offset_writes(config))?;
-        self.state.config = config;
-        Ok(())
+        let update = self.state.plan_offsets(horizontal, vertical)?;
+        self.apply_runtime_update(update)
     }
 
     /// Set the background mode and gray level (0–7).
@@ -1661,49 +1410,32 @@ where
         mode: BackgroundMode,
         gray: u8,
     ) -> Result<(), Error<SPI::Error>> {
-        let config = Config {
-            background_mode: mode,
-            ..self.state.config.with_gray_background(gray)?
-        };
-        let vm1 = vm1_value(config);
-        self.write_runtime_registers([(registers::VM1, vm1)])?;
-        self.state.config = config;
-        self.state.runtime.vm1 = vm1;
-        Ok(())
+        let update = self.state.plan_background(mode, gray)?;
+        self.apply_runtime_update(update)
     }
 
     /// Enable or hide the overlay without clearing the display cells.
     pub fn set_osd_enabled(&mut self, enabled: bool) -> Result<(), Error<SPI::Error>> {
-        let config = self.state.config.with_osd_enabled(enabled);
-        let vm0 = vm0_value(config, self.state.runtime.video_mode);
-        self.write_runtime_registers([(registers::VM0, vm0)])?;
-        self.state.config = config;
-        self.state.runtime.vm0 = vm0;
-        Ok(())
+        let update = self.state.plan_osd_enabled(enabled);
+        self.apply_runtime_update(update)
     }
 
     pub fn set_invert(&mut self, invert: bool) -> Result<(), Error<SPI::Error>> {
-        let config = self.state.config.with_invert(invert);
-        let dmm = dmm_value(config);
-        self.write_runtime_registers([(registers::DMM, dmm)])?;
-        if self.state.runtime.dmm != dmm {
-            self.invalidate_display();
-        }
-        self.state.config = config;
-        self.state.runtime.dmm = dmm;
-        Ok(())
+        let update = self.state.plan_invert(invert);
+        self.apply_runtime_update(update)
     }
 
-    fn write_runtime_registers(
+    fn apply_runtime_update(
         &mut self,
-        writes: impl IntoIterator<Item = (u8, u8)>,
+        update: RuntimeUpdate<impl IntoIterator<Item = (u8, u8)>>,
     ) -> Result<(), Error<SPI::Error>> {
         self.recover_pending_write()?;
         // Restore the last committed configuration if SPI fails or the write is cancelled.
-        self.pending_config_restore =
-            Some(ConfigRegisters::new(self.state.config, self.state.runtime));
-        self.write_registers(writes)?;
-        self.pending_config_restore = None;
+        self.recovery.config_restore = Some(self.state.config_registers());
+        self.write_registers(update.writes)?;
+        self.recovery.config_restore = None;
+        self.state
+            .commit_runtime_settings(update.config, update.runtime, &mut self.recovery);
         Ok(())
     }
 
@@ -1720,12 +1452,10 @@ where
 
     fn prepare_flush(&mut self, screen: &Screen) -> Result<(), Error<SPI::Error>> {
         self.state.check_geometry(screen)?;
-        if self.pending_config_restore.is_some() {
+        if self.recovery.config_restore.is_some() {
             self.recover_pending_write()?;
         }
-        if self.shadow_invalidated {
-            self.invalidate_display();
-        }
+        self.state.apply_shadow_invalidation(&mut self.recovery);
         Ok(())
     }
 
@@ -1734,12 +1464,11 @@ where
     /// Returns [`ScreenError::GeometryMismatch`] if the screen geometry differs.
     pub fn flush_next(&mut self, screen: &Screen) -> Result<FlushState, Error<SPI::Error>> {
         self.prepare_flush(screen)?;
-        let Some((start, values)) = self.state.dirty_run(screen) else {
-            self.state.scan_pos = 0;
+        let Some(run) = self.state.next_dirty_run(screen) else {
             return Ok(FlushState::NoChange);
         };
-        self.write_display_run_at(DisplayPosition::from_index(start as u16), values)?;
-        Ok(self.state.finish_run(screen, start + values.len()))
+        self.write_display_run_at(run.position, run.values)?;
+        Ok(self.state.finish_run(screen, run))
     }
 
     /// Write up to `max_cells` dirty cells, including across multiple runs.
@@ -1754,30 +1483,17 @@ where
         max_cells: usize,
     ) -> Result<FlushState, Error<SPI::Error>> {
         if max_cells == 0 {
-            self.state.check_geometry(screen)?;
-            return Ok(if self.is_synced(screen) {
-                FlushState::NoChange
-            } else {
-                FlushState::Partial
-            });
+            return Ok(self.state.flush_status(screen, &self.recovery)?);
         }
         self.prepare_flush(screen)?;
         let mut remaining = max_cells;
         loop {
-            let Some((start, values)) = self.state.dirty_run(screen) else {
-                self.state.scan_pos = 0;
+            let Some(run) = self.state.next_chunk_run(screen, remaining) else {
                 return Ok(FlushState::NoChange);
             };
-            let limit = if self.state.batch_display_writes {
-                remaining.min(DISPLAY_BATCH_CELLS)
-            } else {
-                remaining
-            };
-            let written = values.len().min(limit);
-            let (values, _) = values.split_at(written);
-            self.write_display_run_at(DisplayPosition::from_index(start as u16), values)?;
-            remaining -= written;
-            let state = self.state.finish_run(screen, start + written);
+            self.write_display_run_at(run.position, run.values)?;
+            remaining -= run.values.len();
+            let state = self.state.finish_run(screen, run);
             if state == FlushState::Complete || remaining == 0 {
                 return Ok(state);
             }
@@ -1799,7 +1515,8 @@ where
     ) -> Result<(), Error<SPI::Error>> {
         check_display_range(self.geometry(), position.index(), 1)?;
         self.recover_pending_write()?;
-        self.begin_display_write(position, 1);
+        self.state
+            .begin_display_write(&mut self.recovery, position, 1);
         self.set_display_address(position.index())?;
         self.write_bytes(&[registers::DMDI, sanitize_display_byte(value)])?;
         self.state.commit_display_write(position, &[value]);
@@ -1828,7 +1545,8 @@ where
         }
 
         self.recover_pending_write()?;
-        self.begin_display_write(position, values.len());
+        self.state
+            .begin_display_write(&mut self.recovery, position, values.len());
         self.enable_display_auto_increment()?;
         self.set_display_address(position.index())?;
         for value in values {
@@ -1852,7 +1570,8 @@ where
         let mut buffer = [registers::END_STRING; DISPLAY_BATCH_CELLS + 1];
         let payload = display_batch_payload(&mut buffer, values);
         self.recover_pending_write()?;
-        self.begin_display_write(position, values.len());
+        self.state
+            .begin_display_write(&mut self.recovery, position, values.len());
         self.set_display_address(position.index())?;
         self.enable_display_auto_increment()?;
         self.write_bytes(payload)?;
@@ -1887,172 +1606,14 @@ where
     fn enable_display_auto_increment(&mut self) -> Result<(), Error<SPI::Error>> {
         let dmm = self.state.runtime.dmm;
         // Record the restore before I/O so a failed write or dropped future can recover.
-        self.pending_dmm_restore = Some(dmm);
+        self.recovery.dmm_restore = Some(dmm);
         self.write_bytes(&[registers::DMM, dmm | registers::DMM_AUTO_INCREMENT])
     }
 
     fn restore_dmm(&mut self) -> Result<(), Error<SPI::Error>> {
         self.write_bytes(&[registers::DMM, self.state.runtime.dmm])?;
-        self.pending_dmm_restore = None;
+        self.recovery.dmm_restore = None;
         Ok(())
-    }
-}
-
-fn display_batch_payload<'a>(
-    buffer: &'a mut [u8; DISPLAY_BATCH_CELLS + 1],
-    values: &[u8],
-) -> &'a [u8] {
-    debug_assert!(
-        values.len() <= DISPLAY_BATCH_CELLS,
-        "display batch must leave room for its terminator"
-    );
-    let (payload, _) = buffer.split_at_mut(values.len() + 1);
-    for (byte, value) in payload.iter_mut().zip(values.iter().copied()) {
-        *byte = sanitize_display_byte(value);
-    }
-    payload
-}
-
-fn vm0_matches(device: DeviceType, observed: u8, expected: u8) -> bool {
-    let mask = match device {
-        DeviceType::Max7456 => MAX7456_VM0_MASK,
-        DeviceType::At7456e => u8::MAX,
-    };
-    observed & mask == expected
-}
-
-fn vm0_value(config: Config, video_mode: VideoMode) -> u8 {
-    let mut vm0 = match config.sync_source {
-        SyncSource::Auto => 0,
-        SyncSource::External => registers::VM0_SYNC_MODE_EXTERNAL,
-        SyncSource::Internal => registers::VM0_SYNC_MODE_INTERNAL,
-    };
-    if config.osd_enabled {
-        vm0 |= registers::VM0_OSD_ENABLE;
-    }
-    vm0 |= match video_mode {
-        VideoMode::Pal => registers::VM0_VIDEO_MODE_PAL,
-        VideoMode::Ntsc | VideoMode::Auto => registers::VM0_VIDEO_MODE_NTSC,
-    };
-    vm0
-}
-
-fn vm1_value(config: Config) -> u8 {
-    let mut vm1 = registers::VM1_BLINK_TIME_1 | registers::VM1_BLINK_DUTY_75_25;
-    if matches!(config.background_mode, BackgroundMode::Gray) {
-        vm1 |= registers::VM1_BACKGROUND_MODE_GRAY;
-    }
-    vm1 | ((config.background_gray & 0x07) << 4)
-}
-
-fn dmm_value(config: Config) -> u8 {
-    if config.invert {
-        registers::DMM_INVERT_PIXEL_COLOR
-    } else {
-        0
-    }
-}
-
-fn runtime_state_from_config(
-    device_type: DeviceType,
-    config: Config,
-    video_mode: VideoMode,
-) -> Result<RuntimeState, ConfigError> {
-    let geometry = video_mode
-        .geometry()
-        .ok_or(ConfigError::unsupported(ConfigField::VideoMode))?;
-    Ok(RuntimeState {
-        device_type,
-        video_mode,
-        geometry,
-        vm0: vm0_value(config, video_mode),
-        vm1: vm1_value(config),
-        dmm: dmm_value(config),
-    })
-}
-
-fn row_end(geometry: ScreenGeometry, y: u8) -> u16 {
-    (y as u16 + 1) * geometry.columns() as u16
-}
-
-fn write_text_position(
-    geometry: ScreenGeometry,
-    x: u8,
-    y: u8,
-    values: &[u8],
-) -> Result<DisplayPosition, ScreenError> {
-    let position = display_position(geometry, x, y)?;
-    let len = display_slice_len(values)?;
-    let row_end = row_end(geometry, y);
-    let Some(end) = position.index().checked_add(len) else {
-        return Err(ScreenError::out_of_bounds(position.index(), row_end));
-    };
-    if end > row_end {
-        return Err(ScreenError::out_of_bounds(position.index(), row_end));
-    }
-    Ok(position)
-}
-
-fn check_display_range(
-    geometry: ScreenGeometry,
-    position: u16,
-    len: u16,
-) -> Result<(), ScreenError> {
-    let Some(end) = position.checked_add(len) else {
-        return Err(ScreenError::out_of_bounds(position, geometry.len()));
-    };
-    if end > geometry.len() {
-        return Err(ScreenError::out_of_bounds(position, geometry.len()));
-    }
-    Ok(())
-}
-
-fn brightness_register(black: u8, white: u8) -> u8 {
-    (black << 2) | (3 - white)
-}
-
-fn brightness_writes(value: u8) -> impl Iterator<Item = (u8, u8)> {
-    (registers::RB0..=registers::RB15).map(move |register| (register, value))
-}
-
-fn offset_writes(config: Config) -> [(u8, u8); 2] {
-    [
-        (registers::HOS, hos_from_offset(config.h_offset)),
-        (registers::VOS, vos_from_offset(config.v_offset)),
-    ]
-}
-
-fn hos_from_offset(offset: i8) -> u8 {
-    (32 - i16::from(offset)).min(63) as u8
-}
-
-fn vos_from_offset(offset: i8) -> u8 {
-    (16 - i16::from(offset)).min(31) as u8
-}
-
-fn display_slice_len(values: &[u8]) -> Result<u16, ScreenError> {
-    u16::try_from(values.len()).map_err(|_err| ScreenError::input_too_long(values.len(), u16::MAX))
-}
-
-fn display_position(
-    geometry: ScreenGeometry,
-    x: u8,
-    y: u8,
-) -> Result<DisplayPosition, ScreenError> {
-    geometry
-        .index(x, y)
-        .map(DisplayPosition::from_index)
-        .ok_or_else(|| ScreenError::invalid_coordinate(x, y, geometry.columns(), geometry.rows()))
-}
-
-fn detected_video_mode(status: Status) -> Option<VideoMode> {
-    if status.video_lost() {
-        None
-    } else if status.pal() {
-        Some(VideoMode::Pal)
-    } else {
-        // Some compatible chips report no NTSC bit even with valid NTSC sync.
-        Some(VideoMode::Ntsc)
     }
 }
 
@@ -2090,7 +1651,14 @@ where
 mod test {
     extern crate std;
 
+    use super::encoding::brightness_register;
+    use super::encoding::dmm_value;
+    use super::encoding::offset_writes;
+    use super::encoding::vm0_value;
+    use super::encoding::vm1_value;
     use super::*;
+    use crate::error::ConfigError;
+    use crate::error::ConfigField;
     use embedded_hal::delay::DelayNs as BlockingDelayNs;
     use embedded_hal_async::delay::DelayNs as AsyncDelayNs;
     use embedded_hal_mock::eh1::delay::CheckedDelay;
@@ -2882,6 +2450,29 @@ mod test {
     }
 
     #[test]
+    fn test_batched_flush_next_writes_the_entire_dirty_run() {
+        let config = test_config();
+        let mut expectations = init_success_expectations(registers::CMAL_CA8_BIT);
+        let screen = Screen::new(config.video_mode.geometry().unwrap());
+        for (batch, values) in screen.as_slice().chunks(DISPLAY_BATCH_CELLS).enumerate() {
+            push_batch(
+                &mut expectations,
+                (batch * DISPLAY_BATCH_CELLS) as u16,
+                values,
+                dmm_value(config),
+            );
+        }
+        let mut driver = Max7456Blocking::new(SpiMock::new(&expectations))
+            .init(&mut NoopDelay, config)
+            .unwrap();
+        driver.set_display_write_batching(true);
+
+        assert_eq!(driver.flush_next(&screen).unwrap(), FlushState::Complete);
+        assert!(driver.is_synced(&screen));
+        driver.release().done();
+    }
+
+    #[test]
     fn test_flush_blocking_redraws_after_direct_write() {
         let config = Config {
             video_mode: VideoMode::Ntsc,
@@ -2978,7 +2569,10 @@ mod test {
         driver.flush(&first).await.unwrap();
         assert!(driver.is_synced(&first));
 
-        driver.write_text(0, 0, &[b'Q', UNSYNCED]).await.unwrap();
+        driver
+            .write_text(0, 0, &[b'Q', registers::END_STRING])
+            .await
+            .unwrap();
         assert!(!driver.is_synced(&first));
         assert!(driver.is_synced(&second));
         driver.flush(&second).await.unwrap();
@@ -3214,7 +2808,8 @@ mod test {
     async fn test_batched_flush_recovers_after_cancellation() {
         use core::future::Future;
         use core::pin::pin;
-        use core::task::{Context, Waker};
+        use core::task::Context;
+        use core::task::Waker;
 
         let config = test_config();
         let mut expectations = init_success_expectations(registers::CMAL_CA8_BIT);
@@ -3304,7 +2899,8 @@ mod test {
     async fn test_default_flush_recovers_after_cancellation() {
         use core::future::Future;
         use core::pin::pin;
-        use core::task::{Context, Waker};
+        use core::task::Context;
+        use core::task::Waker;
 
         let config = test_config();
         let mut expectations = init_success_expectations(registers::CMAL_CA8_BIT);
@@ -3569,16 +3165,9 @@ mod test {
             registers::VM0,
             vm0_value(config, resolved_mode),
         );
-        push_write(
-            expectations,
-            registers::HOS,
-            hos_from_offset(config.h_offset),
-        );
-        push_write(
-            expectations,
-            registers::VOS,
-            vos_from_offset(config.v_offset),
-        );
+        for (register, value) in offset_writes(config) {
+            push_write(expectations, register, value);
+        }
         push_write(expectations, registers::VM1, vm1_value(config));
         push_write(expectations, registers::DMM, dmm_value(config));
 
