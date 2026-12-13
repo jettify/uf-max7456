@@ -54,15 +54,19 @@ pub(super) struct Recovery {
 }
 
 impl Recovery {
+    pub(super) fn has_pending_restore(&self) -> bool {
+        self.dmm_restore.is_some() || self.vm0_restore.is_some() || self.config_restore.is_some()
+    }
+
     pub(super) fn invalidate_shadow(&mut self) {
         self.shadow_invalidated = true;
     }
 
     pub(super) fn record_raw_write(&mut self, register: u8, value: u8) {
         // A failed or cancelled SPI write may still have started the clear.
-        self.display_clear_pending =
-            register == registers::DMM && value & registers::DMM_CLEAR_DISPLAY != 0;
-        if self.display_clear_pending
+        let started_clear = register == registers::DMM && value & registers::DMM_CLEAR_DISPLAY != 0;
+        self.display_clear_pending |= started_clear;
+        if started_clear
             || register == registers::DMDI
             || (register == registers::VM0 && value & registers::VM0_RESET != 0)
         {
@@ -234,7 +238,7 @@ impl Configured {
     }
 
     pub(super) fn is_synced(&self, screen: &Screen, recovery: &Recovery) -> bool {
-        recovery.config_restore.is_none()
+        !recovery.has_pending_restore()
             && !recovery.shadow_invalidated
             && self.shadow_matches(screen)
     }

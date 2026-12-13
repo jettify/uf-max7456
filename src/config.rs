@@ -43,7 +43,7 @@ impl ScreenGeometry {
         }
 
         let len = columns as u16 * rows as u16;
-        if len == 0 || len > MAX_SCREEN_CELLS {
+        if len > MAX_SCREEN_CELLS {
             return Err(GeometryError::TooLarge {
                 columns,
                 rows,
@@ -195,8 +195,9 @@ impl Config {
         self
     }
 
-    /// Validate the brightness, background gray, and display offsets.
+    /// Validate the reset poll count, brightness, background gray, and display offsets.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        validate_reset_poll_max_tries(self.reset_poll_max_tries)?;
         validate_brightness(self.black_level, self.white_level)?;
         validate_background_gray(self.background_gray)?;
         validate_offsets(self.h_offset, self.v_offset)
@@ -224,21 +225,30 @@ impl Config {
     }
 }
 
+fn validate_reset_poll_max_tries(max_tries: u16) -> Result<(), ConfigError> {
+    validate_range(
+        ConfigField::ResetPollMaxTries,
+        i32::from(max_tries),
+        1,
+        i32::from(u16::MAX),
+    )
+}
+
 fn validate_background_gray(gray: u8) -> Result<(), ConfigError> {
-    validate_range(ConfigField::BackgroundGray, i16::from(gray), 0, 7)
+    validate_range(ConfigField::BackgroundGray, i32::from(gray), 0, 7)
 }
 
 fn validate_offsets(h_offset: i8, v_offset: i8) -> Result<(), ConfigError> {
-    validate_range(ConfigField::HOffset, i16::from(h_offset), -32, 31)?;
-    validate_range(ConfigField::VOffset, i16::from(v_offset), -16, 15)
+    validate_range(ConfigField::HOffset, i32::from(h_offset), -32, 31)?;
+    validate_range(ConfigField::VOffset, i32::from(v_offset), -16, 15)
 }
 
 fn validate_brightness(black: u8, white: u8) -> Result<(), ConfigError> {
-    validate_range(ConfigField::BlackLevel, i16::from(black), 0, 3)?;
-    validate_range(ConfigField::WhiteLevel, i16::from(white), 0, 3)
+    validate_range(ConfigField::BlackLevel, i32::from(black), 0, 3)?;
+    validate_range(ConfigField::WhiteLevel, i32::from(white), 0, 3)
 }
 
-fn validate_range(field: ConfigField, value: i16, min: i16, max: i16) -> Result<(), ConfigError> {
+fn validate_range(field: ConfigField, value: i32, min: i32, max: i32) -> Result<(), ConfigError> {
     if (min..=max).contains(&value) {
         Ok(())
     } else {

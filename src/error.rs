@@ -3,6 +3,7 @@ use crate::config::ScreenGeometry;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum ConfigField {
+    ResetPollMaxTries,
     BlackLevel,
     WhiteLevel,
     BackgroundGray,
@@ -30,9 +31,9 @@ pub enum GeometryError {
 pub enum ConfigError {
     OutOfRange {
         field: ConfigField,
-        min: i16,
-        max: i16,
-        got: i16,
+        min: i32,
+        max: i32,
+        got: i32,
     },
     Unsupported {
         field: ConfigField,
@@ -40,7 +41,7 @@ pub enum ConfigError {
 }
 
 impl ConfigError {
-    pub const fn out_of_range(field: ConfigField, min: i16, max: i16, got: i16) -> Self {
+    pub const fn out_of_range(field: ConfigField, min: i32, max: i32, got: i32) -> Self {
         Self::OutOfRange {
             field,
             min,

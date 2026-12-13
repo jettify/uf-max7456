@@ -662,12 +662,13 @@ where
             self.write_end_string().await?;
         }
         let vm0 = self.raw_read_register(registers::VM0).await?;
+        let glyph_pending = self.recovery.vm0_restore.is_some();
         if self.recovery.config_restore.is_none()
-            && expected.vm0_matches(self.state.runtime.device_type, vm0)
-            && (!expected.needs_secondary_stall_checks()
+            && expected.vm0_matches_state(self.state.runtime.device_type, vm0, glyph_pending)
+            && (!expected.needs_secondary_stall_checks(glyph_pending)
                 || self.stall_registers_match(expected).await?)
         {
-            if self.recovery.vm0_restore.is_some() {
+            if glyph_pending {
                 self.finish_glyph_write(delay).await?;
             }
             return Ok(false);
@@ -802,7 +803,7 @@ where
 
     async fn prepare_flush(&mut self, screen: &Screen) -> Result<(), Error<SPI::Error>> {
         self.state.check_geometry(screen)?;
-        if self.recovery.config_restore.is_some() {
+        if self.recovery.has_pending_restore() {
             self.recover_pending_write().await?;
         }
         self.state.apply_shadow_invalidation(&mut self.recovery);
@@ -953,7 +954,10 @@ where
         let state = self.state.runtime;
         let position = display_position(state.geometry, 0, y)?;
         let spaces = [b' '; 30];
-        self.write_display_run_at(position, &spaces).await
+        let row = spaces
+            .get(..state.geometry.columns() as usize)
+            .unwrap_or(&spaces);
+        self.write_display_run_at(position, row).await
     }
 
     async fn set_display_address(&mut self, position: u16) -> Result<(), Error<SPI::Error>> {
@@ -1318,11 +1322,13 @@ where
             self.write_end_string()?;
         }
         let vm0 = self.raw_read_register(registers::VM0)?;
+        let glyph_pending = self.recovery.vm0_restore.is_some();
         if self.recovery.config_restore.is_none()
-            && expected.vm0_matches(self.state.runtime.device_type, vm0)
-            && (!expected.needs_secondary_stall_checks() || self.stall_registers_match(expected)?)
+            && expected.vm0_matches_state(self.state.runtime.device_type, vm0, glyph_pending)
+            && (!expected.needs_secondary_stall_checks(glyph_pending)
+                || self.stall_registers_match(expected)?)
         {
-            if self.recovery.vm0_restore.is_some() {
+            if glyph_pending {
                 self.finish_glyph_write(delay)?;
             }
             return Ok(false);
@@ -1452,7 +1458,7 @@ where
 
     fn prepare_flush(&mut self, screen: &Screen) -> Result<(), Error<SPI::Error>> {
         self.state.check_geometry(screen)?;
-        if self.recovery.config_restore.is_some() {
+        if self.recovery.has_pending_restore() {
             self.recover_pending_write()?;
         }
         self.state.apply_shadow_invalidation(&mut self.recovery);
@@ -1594,7 +1600,10 @@ where
         let state = self.state.runtime;
         let position = display_position(state.geometry, 0, y)?;
         let spaces = [b' '; 30];
-        self.write_display_run_at(position, &spaces)
+        let row = spaces
+            .get(..state.geometry.columns() as usize)
+            .unwrap_or(&spaces);
+        self.write_display_run_at(position, row)
     }
 
     fn set_display_address(&mut self, position: u16) -> Result<(), Error<SPI::Error>> {
@@ -1738,6 +1747,29 @@ mod test {
                 -32,
                 31,
                 -33
+            ))
+        );
+        driver.release().done();
+        delay.done();
+    }
+
+    #[test]
+    fn test_zero_reset_poll_max_tries_rejected_without_io() {
+        let config = Config {
+            reset_poll_max_tries: 0,
+            ..test_config()
+        };
+        let driver = Max7456Blocking::new(SpiMock::new(&[]));
+        let mut delay = CheckedDelay::new(&[]);
+
+        let (driver, error) = driver.init(&mut delay, config).unwrap_err().into_parts();
+        assert_eq!(
+            error,
+            Error::Config(ConfigError::out_of_range(
+                ConfigField::ResetPollMaxTries,
+                1,
+                i32::from(u16::MAX),
+                0
             ))
         );
         driver.release().done();
@@ -1900,8 +1932,120 @@ mod test {
         }
 
         assert_eq!(driver.write_char(0, 0, b'A').await, Err(Error::NvrBusy));
-        assert!(driver.is_synced(&screen));
+        assert!(!driver.is_synced(&screen));
+        assert_eq!(
+            driver.flush_chunk(&screen, 0).await.unwrap(),
+            FlushState::Partial
+        );
         driver.write_char(0, 0, b'A').await.unwrap();
+        driver.release().done();
+    }
+
+    #[futures_test::test]
+    async fn test_flush_restores_pending_vm0_without_redrawing() {
+        use core::future::Future;
+        use core::future::pending;
+        use core::pin::pin;
+        use core::task::Context;
+        use core::task::Waker;
+
+        struct PauseWhileBusy;
+        impl AsyncDelayNs for PauseWhileBusy {
+            async fn delay_ns(&mut self, ns: u32) {
+                if ns == 1_000_000 {
+                    pending::<()>().await;
+                }
+            }
+        }
+
+        let mut expectations = init_success_expectations(registers::CMAL_CA8_BIT);
+        let vm0 = registers::VM0_VIDEO_MODE_PAL | registers::VM0_OSD_ENABLE;
+        let pixels = [0x55; GLYPH_BYTES];
+        let glyphs = [pixels, [0xAA; GLYPH_BYTES]];
+        push_display_run(&mut expectations, 0, &[b' '; MAX_SCREEN_CELLS as usize]);
+        push_glyph_program(&mut expectations, vm0, 1, 0x40, &pixels);
+        push_read(&mut expectations, registers::STAT, registers::STAT_NVR_BUSY);
+        push_read(&mut expectations, registers::STAT, registers::STAT_NVR_BUSY);
+        push_read(&mut expectations, registers::STAT, 0);
+        push_write(&mut expectations, registers::VM0, vm0);
+
+        let mut driver = Max7456Async::new(SpiMock::new(&expectations))
+            .init(&mut AsyncNoopDelay, test_config())
+            .await
+            .unwrap();
+        let screen = driver.screen();
+        driver.flush(&screen).await.unwrap();
+        let mut delay = PauseWhileBusy;
+        {
+            let mut upload = pin!(driver.write_glyphs(&mut delay, 257, &glyphs));
+            let mut context = Context::from_waker(Waker::noop());
+            assert!(upload.as_mut().poll(&mut context).is_pending());
+        }
+
+        assert!(!driver.is_synced(&screen));
+        assert_eq!(
+            driver.flush_chunk(&screen, 0).await.unwrap(),
+            FlushState::Partial
+        );
+        assert_eq!(driver.flush_next(&screen).await, Err(Error::NvrBusy));
+        assert!(!driver.is_synced(&screen));
+        assert_eq!(
+            driver.flush_next(&screen).await.unwrap(),
+            FlushState::NoChange
+        );
+        assert!(driver.is_synced(&screen));
+        driver.release().done();
+    }
+
+    #[futures_test::test]
+    async fn test_reinit_if_stalled_restores_pending_vm0_without_false_stall() {
+        use core::future::Future;
+        use core::future::pending;
+        use core::pin::pin;
+        use core::task::Context;
+        use core::task::Waker;
+
+        struct PauseWhileBusy;
+        impl AsyncDelayNs for PauseWhileBusy {
+            async fn delay_ns(&mut self, ns: u32) {
+                if ns == 1_000_000 {
+                    pending::<()>().await;
+                }
+            }
+        }
+
+        let mut expectations = init_success_expectations(registers::CMAL_CA8_BIT);
+        let vm0 = registers::VM0_VIDEO_MODE_PAL | registers::VM0_OSD_ENABLE;
+        let pixels = [0x55; GLYPH_BYTES];
+        let glyphs = [pixels, [0xAA; GLYPH_BYTES]];
+        push_display_run(&mut expectations, 0, &[b' '; MAX_SCREEN_CELLS as usize]);
+        push_glyph_program(&mut expectations, vm0, 1, 0x40, &pixels);
+        push_read(&mut expectations, registers::STAT, registers::STAT_NVR_BUSY);
+        // reinit_if_stalled observes VM0 with OSD disabled (not a hardware stall).
+        push_end_string(&mut expectations);
+        push_read(
+            &mut expectations,
+            registers::VM0,
+            registers::VM0_VIDEO_MODE_PAL,
+        );
+        push_read(&mut expectations, registers::STAT, 0);
+        push_write(&mut expectations, registers::VM0, vm0);
+
+        let mut driver = Max7456Async::new(SpiMock::new(&expectations))
+            .init(&mut AsyncNoopDelay, test_config())
+            .await
+            .unwrap();
+        let screen = driver.screen();
+        driver.flush(&screen).await.unwrap();
+        let mut delay = PauseWhileBusy;
+        {
+            let mut upload = pin!(driver.write_glyphs(&mut delay, 257, &glyphs));
+            let mut context = Context::from_waker(Waker::noop());
+            assert!(upload.as_mut().poll(&mut context).is_pending());
+        }
+
+        assert!(!driver.reinit_if_stalled(&mut AsyncNoopDelay).await.unwrap());
+        assert!(driver.is_synced(&screen));
         driver.release().done();
     }
 

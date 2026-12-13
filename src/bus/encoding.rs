@@ -62,6 +62,13 @@ impl ConfigRegisters {
             .chain(brightness_writes(self.brightness))
     }
 
+    pub(super) fn without_osd_enable(self) -> Self {
+        Self {
+            vm0: self.vm0 & !registers::VM0_OSD_ENABLE,
+            ..self
+        }
+    }
+
     pub(super) fn vm0_matches(self, device: DeviceType, observed: u8) -> bool {
         let mask = match device {
             DeviceType::Max7456 => MAX7456_VM0_MASK,
@@ -70,9 +77,19 @@ impl ConfigRegisters {
         observed & mask == self.vm0
     }
 
-    pub(super) fn needs_secondary_stall_checks(self) -> bool {
+    pub(super) fn vm0_matches_state(
+        self,
+        device: DeviceType,
+        observed: u8,
+        glyph_pending: bool,
+    ) -> bool {
+        self.vm0_matches(device, observed)
+            || (glyph_pending && self.without_osd_enable().vm0_matches(device, observed))
+    }
+
+    pub(super) fn needs_secondary_stall_checks(self, glyph_pending: bool) -> bool {
         // NTSC with the overlay disabled can have the same VM0 as a reset chip.
-        self.vm0 == 0
+        self.vm0 == 0 || (glyph_pending && self.without_osd_enable().vm0 == 0)
     }
 
     pub(super) fn stall_checks(self) -> [RegisterCheck; 5] {
