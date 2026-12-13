@@ -1,3 +1,5 @@
+use core::fmt;
+
 use crate::config::MAX_SCREEN_CELLS;
 use crate::config::ScreenGeometry;
 use crate::error::ScreenError;
@@ -18,11 +20,25 @@ pub enum FlushState {
     Complete,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Screen {
     geometry: ScreenGeometry,
     buffer: [u8; SCREEN_BUFFER_LEN],
+}
+
+impl fmt::Debug for Screen {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Screen")
+            .field("geometry", &self.geometry)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "defmt")]
+impl defmt::Format for Screen {
+    fn format(&self, fmt: defmt::Formatter) {
+        defmt::write!(fmt, "Screen {{ geometry: {}, .. }}", self.geometry);
+    }
 }
 
 impl Screen {
@@ -96,6 +112,39 @@ impl Screen {
         Ok(())
     }
 
+    pub fn write_str(&mut self, x: u8, y: u8, text: &str) -> ScreenResult<()> {
+        self.write_bytes(x, y, text.as_bytes())
+    }
+
+    /// Write bytes starting at `(x, y)`, clipping cleanly at the end of the row.
+    ///
+    /// Returns the number of cells written, or `0` if `(x, y)` is out of bounds.
+    pub fn draw_bytes(&mut self, x: u8, y: u8, values: &[u8]) -> usize {
+        let Some(position) = self.geometry.index(x, y) else {
+            return 0;
+        };
+        let remaining = usize::from(self.geometry.columns() - x);
+        let count = values.len().min(remaining);
+        let start = usize::from(position);
+        let slice = self.active_range_mut(start, start + count);
+        for (slot, value) in slice.iter_mut().zip(values.iter().copied()) {
+            *slot = sanitize_display_byte(value);
+        }
+        count
+    }
+
+    /// Write a string starting at `(x, y)`, clipping cleanly at the end of the row.
+    ///
+    /// Returns the number of cells written, or `0` if `(x, y)` is out of bounds.
+    pub fn draw_str(&mut self, x: u8, y: u8, text: &str) -> usize {
+        self.draw_bytes(x, y, text.as_bytes())
+    }
+
+    /// Return a [`core::fmt::Write`] cursor starting at `(x, y)` that clips at the end of the row.
+    pub fn cursor(&mut self, x: u8, y: u8) -> ScreenCursor<'_> {
+        ScreenCursor { screen: self, x, y }
+    }
+
     fn write_cell(&mut self, index: u16, value: u8) -> ScreenResult<()> {
         if index >= self.geometry.len() {
             return Err(ScreenError::out_of_bounds(index, self.geometry.len()));
@@ -124,6 +173,24 @@ impl Screen {
         self.buffer
             .get_mut(index)
             .unwrap_or_else(|| unreachable!("validated display index out of bounds"))
+    }
+}
+
+/// A single-row [`core::fmt::Write`] cursor over a [`Screen`].
+///
+/// Writes clip cleanly at the end of the row without wrapping or failing.
+#[derive(Debug)]
+pub struct ScreenCursor<'a> {
+    screen: &'a mut Screen,
+    x: u8,
+    y: u8,
+}
+
+impl fmt::Write for ScreenCursor<'_> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let written = self.screen.draw_str(self.x, self.y, s);
+        self.x = self.x.saturating_add(written as u8);
+        Ok(())
     }
 }
 
@@ -185,5 +252,57 @@ mod test {
             screen.as_slice().get(ntsc.len() as usize).copied(),
             Some(b' ')
         );
+    }
+
+    #[test]
+    fn test_screen_debug_is_compact() {
+        extern crate std;
+
+        let geometry = VideoMode::Pal.geometry().unwrap();
+        let screen = Screen::new(geometry);
+        let formatted = std::format!("{screen:?}");
+        assert!(formatted.contains("Screen"));
+        assert!(formatted.contains("geometry"));
+        assert!(!formatted.contains("buffer"));
+    }
+
+    #[test]
+    fn test_screen_write_str_and_clipped_draw() {
+        let geometry = VideoMode::Pal.geometry().unwrap();
+        let mut screen = Screen::new(geometry);
+
+        screen.write_str(0, 0, "OSD").unwrap();
+        assert_eq!(screen.as_slice().get(0..3), Some(b"OSD".as_slice()));
+
+        // Clipping at row end does not bleed into the next row.
+        let written = screen.draw_str(28, 0, "12345");
+        assert_eq!(written, 2);
+        assert_eq!(screen.as_slice().get(28..30), Some(b"12".as_slice()));
+        assert_eq!(screen.as_slice().get(30).copied(), Some(b' '));
+
+        // Out-of-bounds start writes nothing.
+        assert_eq!(screen.draw_bytes(30, 0, b"X"), 0);
+        assert_eq!(screen.draw_str(0, 16, "X"), 0);
+    }
+
+    #[test]
+    fn test_screen_cursor_formats_and_clips_at_row_end() {
+        use core::fmt::Write;
+
+        let geometry = VideoMode::Pal.geometry().unwrap();
+        let mut screen = Screen::new(geometry);
+
+        write!(screen.cursor(1, 0), "BAT {:>4.1}V", 16.4_f32).unwrap();
+        assert_eq!(screen.as_slice().get(1..10), Some(b"BAT 16.4V".as_slice()));
+
+        // Multi-chunk writes advance the cursor and clip cleanly at row end.
+        let mut cursor = screen.cursor(27, 1);
+        write!(cursor, "AB").unwrap();
+        write!(cursor, "CDEF").unwrap();
+        assert_eq!(screen.as_slice().get(57..60), Some(b"ABC".as_slice()));
+        assert_eq!(screen.as_slice().get(60).copied(), Some(b' '));
+
+        // Out-of-bounds cursor is a no-op.
+        write!(screen.cursor(0, 16), "IGNORED").unwrap();
     }
 }

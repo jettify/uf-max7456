@@ -34,6 +34,8 @@ pub const RB13: u8 = 0x1d;
 pub const RB14: u8 = 0x1e;
 pub const RB15: u8 = 0x1f;
 
+pub const DMDO: u8 = 0x30;
+pub const CMDO: u8 = 0x40;
 pub const OSDBL: u8 = 0x6c;
 pub const STAT: u8 = 0xa0;
 
@@ -55,6 +57,7 @@ pub const DMM_INVERT_PIXEL_COLOR: u8 = 0x08;
 
 pub const OSDM_DEFAULT: u8 = 0x1b;
 pub const CMAL_CA8_BIT: u8 = 1 << 6;
+pub const CMM_READ_NVR: u8 = 0x50;
 pub const CMM_WRITE_NVR: u8 = 0xa0;
 
 pub const STAT_PAL: u8 = 0x01;

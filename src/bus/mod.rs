@@ -1,3 +1,5 @@
+use core::fmt;
+
 use embedded_hal::delay::DelayNs as BlockingDelayNs;
 use embedded_hal::spi::Operation as BlockingOperation;
 use embedded_hal::spi::SpiDevice as BlockingSpiDevice;
@@ -157,6 +159,26 @@ impl<Driver, SpiError> InitError<Driver, SpiError> {
 
     pub fn driver(&self) -> &Driver {
         &self.driver
+    }
+}
+
+impl<Driver, SpiError> From<InitError<Driver, SpiError>> for Error<SpiError> {
+    fn from(value: InitError<Driver, SpiError>) -> Self {
+        value.error
+    }
+}
+
+impl<Driver, SpiError: fmt::Display> fmt::Display for InitError<Driver, SpiError> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl<Driver: fmt::Debug, SpiError: fmt::Debug + fmt::Display> core::error::Error
+    for InitError<Driver, SpiError>
+{
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        self.error.source()
     }
 }
 
@@ -1773,6 +1795,27 @@ mod test {
             ))
         );
         driver.release().done();
+        delay.done();
+    }
+
+    #[test]
+    fn test_init_error_converts_into_error_and_formats() {
+        let config = Config {
+            white_level: 4,
+            ..test_config()
+        };
+        let driver = Max7456Blocking::new(SpiMock::new(&[]));
+        let mut delay = CheckedDelay::new(&[]);
+
+        let mut init_err = driver.init(&mut delay, config).unwrap_err();
+        let formatted = std::format!("{init_err}");
+        assert!(formatted.contains("white_level"));
+        init_err.driver.bus().done();
+        let err: Error<_> = init_err.into();
+        assert_eq!(
+            err,
+            Error::Config(ConfigError::out_of_range(ConfigField::WhiteLevel, 0, 3, 4))
+        );
         delay.done();
     }
 

@@ -34,3 +34,4 @@ pub use error::ScreenError;
 pub use error::ScreenResult;
 pub use screen::FlushState;
 pub use screen::Screen;
+pub use screen::ScreenCursor;
