@@ -20,19 +20,20 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.95.0
         with:
-          components: clippy
           targets: thumbv7em-none-eabihf
+          components: clippy
       - name: Install Just
         uses: taiki-e/install-action@just
       - name: Verify release
         run: |
-          just ci
+          just ci ci-stm32
           cargo check --locked --lib --all-features --target thumbv7em-none-eabihf
+          RUSTDOCFLAGS="-D warnings" cargo doc --locked --all-features --no-deps
           cargo package --locked --all-features
       - name: Run release-plz
-        uses: release-plz/action@v0.5
+        uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
         with:
           command: release
         env:
@@ -53,9 +54,9 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.95.0
       - name: Run release-plz
-        uses: release-plz/action@v0.5
+        uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
         with:
           command: release-pr
         env:
