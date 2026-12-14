@@ -42,7 +42,8 @@ impl ScreenGeometry {
             return Err(GeometryError::ZeroRows);
         }
 
-        let len = columns as u16 * rows as u16;
+        let geometry = Self::new_unchecked(columns, rows);
+        let len = geometry.len;
         if len > MAX_SCREEN_CELLS {
             return Err(GeometryError::TooLarge {
                 columns,
@@ -52,14 +53,14 @@ impl ScreenGeometry {
             });
         }
 
-        Ok(Self::new_unchecked(columns, rows))
+        Ok(geometry)
     }
 
     const fn new_unchecked(columns: u8, rows: u8) -> Self {
         Self {
             columns,
             rows,
-            len: columns as u16 * rows as u16,
+            len: (columns as u16).saturating_mul(rows as u16),
         }
     }
 
@@ -85,10 +86,18 @@ impl ScreenGeometry {
 
     pub const fn index(self, x: u8, y: u8) -> Option<u16> {
         if self.contains(x, y) {
-            Some((y as u16 * self.columns as u16) + x as u16)
+            self.row_start(y).checked_add(x as u16)
         } else {
             None
         }
+    }
+
+    const fn row_start(self, y: u8) -> u16 {
+        (y as u16).saturating_mul(self.columns as u16)
+    }
+
+    pub(crate) const fn row_end(self, y: u8) -> u16 {
+        self.row_start(y).saturating_add(self.columns as u16)
     }
 }
 

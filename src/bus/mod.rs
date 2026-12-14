@@ -1,4 +1,5 @@
 use core::fmt;
+use core::ops::Range;
 
 use crate::config::Config;
 use crate::config::MAX_SCREEN_CELLS;
@@ -33,11 +34,11 @@ pub enum DeviceType {
 }
 
 impl DeviceType {
-    pub(super) fn validate_glyph_range<SpiError>(
+    pub(super) fn glyph_range<SpiError>(
         self,
         start: u16,
         len: usize,
-    ) -> Result<(), Error<SpiError>> {
+    ) -> Result<Range<u16>, Error<SpiError>> {
         let slots = match self {
             Self::Max7456 => 256,
             Self::At7456e => 512,
@@ -48,13 +49,15 @@ impl DeviceType {
                 slots,
             });
         }
-        if len > usize::from(slots - start) {
-            return Err(Error::GlyphOutOfRange {
+        let end = u16::try_from(len)
+            .ok()
+            .and_then(|len| start.checked_add(len))
+            .filter(|end| *end <= slots)
+            .ok_or(Error::GlyphOutOfRange {
                 index: slots,
                 slots,
-            });
-        }
-        Ok(())
+            })?;
+        Ok(start..end)
     }
 }
 
@@ -126,7 +129,7 @@ pub struct Configured {
     pub(super) runtime: RuntimeState,
     pub(super) batch_display_writes: bool,
     pub(super) shadow: [u8; MAX_SCREEN_CELLS as usize],
-    pub(super) scan_pos: u16,
+    pub(super) scan_pos: usize,
 }
 
 #[derive(Debug)]

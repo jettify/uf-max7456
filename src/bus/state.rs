@@ -1,4 +1,5 @@
 use core::fmt;
+use core::ops::Range;
 
 use super::Configured;
 use super::DISPLAY_BATCH_CELLS;
@@ -279,7 +280,7 @@ impl Configured {
     }
 
     fn plan_dirty_run<'a>(&mut self, screen: &'a Screen, limit: usize) -> Option<DisplayRun<'a>> {
-        let scan_pos = self.scan_pos as usize;
+        let scan_pos = self.scan_pos;
         let cells = screen.as_slice().iter().zip(&self.shadow).enumerate();
         let Some((start, _)) = cells
             .clone()
@@ -298,7 +299,7 @@ impl Configured {
             .take_while(|(desired, written)| desired != written)
             .count();
         Some(DisplayRun {
-            position: DisplayPosition::from_index(start as u16),
+            position: DisplayPosition::from_index(u16::try_from(start).ok()?),
             values: desired.get(..len)?,
         })
     }
@@ -308,17 +309,26 @@ impl Configured {
             self.scan_pos = 0;
             FlushState::Complete
         } else {
-            let end = usize::from(run.position.index()) + run.values.len();
-            self.scan_pos = (end % screen.as_slice().len()) as u16;
+            let end = usize::from(run.position.index()).saturating_add(run.values.len());
+            self.scan_pos = if end == screen.as_slice().len() {
+                0
+            } else {
+                end
+            };
             FlushState::Partial
         }
     }
 
-    fn shadow_range_mut(&mut self, position: DisplayPosition, len: usize) -> &mut [u8] {
-        let start = position.index() as usize;
-        self.shadow
-            .get_mut(start..start + len)
-            .unwrap_or_else(|| unreachable!("validated display range out of bounds"))
+    fn shadow_range_mut(
+        &mut self,
+        position: DisplayPosition,
+        len: usize,
+    ) -> Result<&mut [u8], ScreenError> {
+        let start = usize::from(position.index());
+        let out_of_bounds =
+            ScreenError::out_of_bounds(position.index(), self.runtime.geometry.len());
+        let end = start.checked_add(len).ok_or(out_of_bounds)?;
+        self.shadow.get_mut(start..end).ok_or(out_of_bounds)
     }
 
     pub(super) fn begin_display_write(
@@ -326,25 +336,27 @@ impl Configured {
         recovery: &mut Recovery,
         position: DisplayPosition,
         len: usize,
-    ) {
+    ) -> Result<(), ScreenError> {
         self.apply_shadow_invalidation(recovery);
         // The hardware may receive some or all of the data if this write is interrupted.
-        self.shadow_range_mut(position, len).fill(UNSYNCED);
+        self.shadow_range_mut(position, len)?.fill(UNSYNCED);
+        Ok(())
     }
 
-    pub(super) fn commit_display_write(&mut self, position: DisplayPosition, values: &[u8]) {
+    pub(super) fn commit_display_write(
+        &mut self,
+        position: DisplayPosition,
+        values: &[u8],
+    ) -> Result<(), ScreenError> {
         for (cell, value) in self
-            .shadow_range_mut(position, values.len())
+            .shadow_range_mut(position, values.len())?
             .iter_mut()
             .zip(values)
         {
             *cell = sanitize_display_byte(*value);
         }
+        Ok(())
     }
-}
-
-fn row_end(geometry: ScreenGeometry, y: u8) -> u16 {
-    (y as u16 + 1) * geometry.columns() as u16
 }
 
 pub(super) fn write_text_position(
@@ -355,7 +367,7 @@ pub(super) fn write_text_position(
 ) -> Result<DisplayPosition, ScreenError> {
     let position = display_position(geometry, x, y)?;
     let len = display_slice_len(values)?;
-    let row_end = row_end(geometry, y);
+    let row_end = geometry.row_end(y);
     let Some(end) = position.index().checked_add(len) else {
         return Err(ScreenError::out_of_bounds(position.index(), row_end));
     };
@@ -365,18 +377,18 @@ pub(super) fn write_text_position(
     Ok(position)
 }
 
-pub(super) fn check_display_range(
+pub(super) fn display_range(
     geometry: ScreenGeometry,
     position: u16,
     len: u16,
-) -> Result<(), ScreenError> {
+) -> Result<Range<u16>, ScreenError> {
     let Some(end) = position.checked_add(len) else {
         return Err(ScreenError::out_of_bounds(position, geometry.len()));
     };
     if end > geometry.len() {
         return Err(ScreenError::out_of_bounds(position, geometry.len()));
     }
-    Ok(())
+    Ok(position..end)
 }
 
 pub(super) fn display_slice_len(values: &[u8]) -> Result<u16, ScreenError> {

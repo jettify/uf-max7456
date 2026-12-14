@@ -1,3 +1,5 @@
+use core::ops::Range;
+
 use embedded_hal_async::delay::DelayNs as AsyncDelayNs;
 use embedded_hal_async::spi::Operation as AsyncOperation;
 use embedded_hal_async::spi::SpiDevice as AsyncSpiDevice;
@@ -23,8 +25,8 @@ use super::encoding::glyph_address;
 use super::encoding::runtime_state_from_config;
 use super::state::Recovery;
 use super::state::RuntimeUpdate;
-use super::state::check_display_range;
 use super::state::display_position;
+use super::state::display_range;
 use super::state::display_slice_len;
 use super::state::write_text_position;
 use crate::config::BackgroundMode;
@@ -360,17 +362,18 @@ where
         if glyphs.is_empty() {
             return Ok(());
         }
-        self.state
+        let indices = self
+            .state
             .runtime
             .device_type
-            .validate_glyph_range(start, glyphs.len())?;
+            .glyph_range(start, glyphs.len())?;
         self.wait_display_clear(delay).await?;
         self.finish_glyph_write(delay).await?;
         self.restore_config().await?;
         let vm0 = self.raw_read_register(registers::VM0).await?;
         self.recovery.vm0_restore = Some(vm0);
 
-        let write = self.program_glyphs(delay, vm0, start, glyphs).await;
+        let write = self.program_glyphs(delay, vm0, indices, glyphs).await;
         if matches!(write, Err(Error::NvrBusyTimeout)) {
             // Leave VM0 restoration pending until NVM is ready.
             return write;
@@ -383,16 +386,16 @@ where
         &mut self,
         delay: &mut impl AsyncDelayNs,
         vm0: u8,
-        start: u16,
+        indices: Range<u16>,
         glyphs: &[[u8; GLYPH_BYTES]],
     ) -> Result<(), Error<SPI::Error>> {
         self.write_bytes(&[registers::VM0, vm0 & !registers::VM0_OSD_ENABLE])
             .await?;
         // AT7456E can take tens of microseconds to disable the overlay.
         delay.delay_us(GLYPH_OSD_DISABLE_SETTLE_US).await;
-        for (offset, glyph) in glyphs.iter().enumerate() {
+        for (index, glyph) in indices.zip(glyphs) {
             self.wait_glyph_nvr_idle(delay).await?;
-            self.program_glyph(start + offset as u16, glyph).await?;
+            self.program_glyph(index, glyph).await?;
         }
         Ok(())
     }
@@ -404,9 +407,8 @@ where
     ) -> Result<(), Error<SPI::Error>> {
         let (character, bank) = glyph_address(index);
         self.write_bytes(&[registers::CMAH, character]).await?;
-        for (offset, value) in data.iter().copied().enumerate() {
-            self.write_bytes(&[registers::CMAL, bank | offset as u8])
-                .await?;
+        for (offset, &value) in (0_u8..).zip(data) {
+            self.write_bytes(&[registers::CMAL, bank | offset]).await?;
             self.write_bytes(&[registers::CMDI, value]).await?;
         }
         self.write_bytes(&[registers::CMM, registers::CMM_WRITE_NVR])
@@ -649,7 +651,7 @@ where
                 return Ok(FlushState::NoChange);
             };
             self.write_display_run_at(run.position, run.values).await?;
-            remaining -= run.values.len();
+            remaining = remaining.saturating_sub(run.values.len());
             let state = self.state.finish_run(screen, run);
             if state == FlushState::Complete || remaining == 0 {
                 return Ok(state);
@@ -671,14 +673,14 @@ where
         position: DisplayPosition,
         value: u8,
     ) -> Result<(), Error<SPI::Error>> {
-        check_display_range(self.geometry(), position.index(), 1)?;
+        display_range(self.geometry(), position.index(), 1)?;
         self.recover_pending_write().await?;
         self.state
-            .begin_display_write(&mut self.recovery, position, 1);
+            .begin_display_write(&mut self.recovery, position, 1)?;
         self.set_display_address(position.index()).await?;
         self.write_bytes(&[registers::DMDI, sanitize_display_byte(value)])
             .await?;
-        self.state.commit_display_write(position, &[value]);
+        self.state.commit_display_write(position, &[value])?;
         Ok(())
     }
 
@@ -688,13 +690,15 @@ where
         values: &[u8],
     ) -> Result<(), Error<SPI::Error>> {
         let len = display_slice_len(values)?;
-        check_display_range(self.geometry(), position.index(), len)?;
+        let addresses = display_range(self.geometry(), position.index(), len)?;
         if values.is_empty() {
             return Ok(());
         }
         if self.state.batch_display_writes {
-            for (index, values) in values.chunks(DISPLAY_BATCH_CELLS).enumerate() {
-                let address = position.index() + (index * DISPLAY_BATCH_CELLS) as u16;
+            for (address, values) in addresses
+                .step_by(DISPLAY_BATCH_CELLS)
+                .zip(values.chunks(DISPLAY_BATCH_CELLS))
+            {
                 self.write_display_batch(DisplayPosition::from_index(address), values)
                     .await?;
             }
@@ -706,7 +710,7 @@ where
 
         self.recover_pending_write().await?;
         self.state
-            .begin_display_write(&mut self.recovery, position, values.len());
+            .begin_display_write(&mut self.recovery, position, values.len())?;
         self.enable_display_auto_increment().await?;
         self.set_display_address(position.index()).await?;
         for value in values {
@@ -715,7 +719,7 @@ where
         }
         self.write_end_string().await?;
         self.restore_dmm().await?;
-        self.state.commit_display_write(position, values);
+        self.state.commit_display_write(position, values)?;
         Ok(())
     }
 
@@ -732,12 +736,12 @@ where
         let payload = display_batch_payload(&mut buffer, values);
         self.recover_pending_write().await?;
         self.state
-            .begin_display_write(&mut self.recovery, position, values.len());
+            .begin_display_write(&mut self.recovery, position, values.len())?;
         self.set_display_address(position.index()).await?;
         self.enable_display_auto_increment().await?;
         self.write_bytes(payload).await?;
         self.restore_dmm().await?;
-        self.state.commit_display_write(position, values);
+        self.state.commit_display_write(position, values)?;
         Ok(())
     }
 

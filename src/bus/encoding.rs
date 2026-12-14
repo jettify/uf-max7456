@@ -111,7 +111,12 @@ impl ConfigRegisters {
 
 pub(super) fn glyph_address(index: u16) -> (u8, u8) {
     let [low, high] = index.to_le_bytes();
-    (low, high * registers::CMAL_CA8_BIT)
+    let bank = if high & 1 == 0 {
+        0
+    } else {
+        registers::CMAL_CA8_BIT
+    };
+    (low, bank)
 }
 
 pub(super) fn display_batch_payload<'a>(
@@ -122,7 +127,7 @@ pub(super) fn display_batch_payload<'a>(
         values.len() <= DISPLAY_BATCH_CELLS,
         "display batch must leave room for its terminator"
     );
-    let (payload, _) = buffer.split_at_mut(values.len() + 1);
+    let (payload, _) = buffer.split_at_mut(values.len().saturating_add(1));
     for (byte, value) in payload.iter_mut().zip(values.iter().copied()) {
         *byte = sanitize_display_byte(value);
     }
@@ -180,7 +185,7 @@ pub(super) fn runtime_state_from_config(
 }
 
 pub(super) fn brightness_register(black: u8, white: u8) -> u8 {
-    (black << 2) | (3 - white)
+    (black << 2) | (0b11 ^ white)
 }
 
 pub(super) fn brightness_writes(value: u8) -> impl Iterator<Item = (u8, u8)> {
@@ -195,11 +200,11 @@ pub(super) fn offset_writes(config: Config) -> [(u8, u8); 2] {
 }
 
 fn hos_from_offset(offset: i8) -> u8 {
-    (32 - i16::from(offset)).min(63) as u8
+    32_i8.saturating_sub(offset).clamp(0, 63).unsigned_abs()
 }
 
 fn vos_from_offset(offset: i8) -> u8 {
-    (16 - i16::from(offset)).min(31) as u8
+    16_i8.saturating_sub(offset).clamp(0, 31).unsigned_abs()
 }
 
 pub(super) fn detected_video_mode(status: Status) -> Option<VideoMode> {

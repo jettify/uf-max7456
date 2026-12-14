@@ -55,10 +55,11 @@ impl Screen {
 
     /// Change the geometry, preserving cells by their linear index.
     pub fn resize(&mut self, geometry: ScreenGeometry) {
-        let old_len = self.geometry.len() as usize;
-        let new_len = geometry.len() as usize;
+        let old_len = self.geometry.len();
+        let new_len = geometry.len();
         if new_len < old_len {
-            self.active_range_mut(new_len, old_len).fill(b' ');
+            let (_, removed) = self.active_slice_mut().split_at_mut(usize::from(new_len));
+            removed.fill(b' ');
         }
         self.geometry = geometry;
     }
@@ -68,18 +69,14 @@ impl Screen {
     }
 
     pub fn clear_row(&mut self, y: u8) -> ScreenResult<()> {
-        let rows = self.geometry.rows();
-        if y >= rows {
-            return Err(ScreenError::invalid_coordinate(
-                0,
-                y,
-                self.geometry.columns(),
-                rows,
-            ));
-        }
-        let start = (y as usize) * self.geometry.columns() as usize;
-        let end = start + self.geometry.columns() as usize;
-        self.active_range_mut(start, end).fill(b' ');
+        let start = self.geometry.index(0, y).ok_or_else(|| {
+            ScreenError::invalid_coordinate(0, y, self.geometry.columns(), self.geometry.rows())
+        })?;
+        let end = self.geometry.row_end(y);
+        self.active_slice_mut()
+            .get_mut(usize::from(start)..usize::from(end))
+            .ok_or_else(|| ScreenError::out_of_bounds(start, end))?
+            .fill(b' ');
         Ok(())
     }
 
@@ -87,7 +84,13 @@ impl Screen {
         let index = self.geometry.index(x, y).ok_or_else(|| {
             ScreenError::invalid_coordinate(x, y, self.geometry.columns(), self.geometry.rows())
         })?;
-        self.write_cell(index, value)
+        let len = self.geometry.len();
+        let slot = self
+            .active_slice_mut()
+            .get_mut(usize::from(index))
+            .ok_or_else(|| ScreenError::out_of_bounds(index, len))?;
+        *slot = sanitize_display_byte(value);
+        Ok(())
     }
 
     pub fn write_bytes(&mut self, x: u8, y: u8, values: &[u8]) -> ScreenResult<()> {
@@ -96,7 +99,7 @@ impl Screen {
         })?;
         let len = u16::try_from(values.len())
             .map_err(|_err| ScreenError::input_too_long(values.len(), u16::MAX))?;
-        let row_end = (y as u16 + 1) * self.geometry.columns() as u16;
+        let row_end = self.geometry.row_end(y);
         let end = position
             .checked_add(len)
             .ok_or_else(|| ScreenError::out_of_bounds(position, row_end))?;
@@ -104,8 +107,10 @@ impl Screen {
             return Err(ScreenError::out_of_bounds(position, row_end));
         }
 
-        let start = position as usize;
-        let slice = self.active_range_mut(start, start + values.len());
+        let slice = self
+            .active_slice_mut()
+            .get_mut(usize::from(position)..usize::from(end))
+            .ok_or_else(|| ScreenError::out_of_bounds(position, row_end))?;
         for (slot, value) in slice.iter_mut().zip(values.iter().copied()) {
             *slot = sanitize_display_byte(value);
         }
@@ -123,14 +128,17 @@ impl Screen {
         let Some(position) = self.geometry.index(x, y) else {
             return 0;
         };
-        let remaining = usize::from(self.geometry.columns() - x);
-        let count = values.len().min(remaining);
-        let start = usize::from(position);
-        let slice = self.active_range_mut(start, start + count);
-        for (slot, value) in slice.iter_mut().zip(values.iter().copied()) {
+        let end = self.geometry.row_end(y);
+        let Some(row) = self
+            .active_slice_mut()
+            .get_mut(usize::from(position)..usize::from(end))
+        else {
+            return 0;
+        };
+        for (slot, value) in row.iter_mut().zip(values.iter().copied()) {
             *slot = sanitize_display_byte(value);
         }
-        count
+        values.len().min(row.len())
     }
 
     /// Write a string starting at `(x, y)`, clipping cleanly at the end of the row.
@@ -145,34 +153,13 @@ impl Screen {
         ScreenCursor { screen: self, x, y }
     }
 
-    fn write_cell(&mut self, index: u16, value: u8) -> ScreenResult<()> {
-        if index >= self.geometry.len() {
-            return Err(ScreenError::out_of_bounds(index, self.geometry.len()));
-        }
-        *self.active_index_mut(index as usize) = sanitize_display_byte(value);
-        Ok(())
-    }
-
     pub fn as_slice(&self) -> &[u8] {
-        self.buffer
-            .get(..self.geometry.len() as usize)
-            .unwrap_or_else(|| unreachable!("validated geometry range out of bounds"))
+        // ScreenGeometry guarantees the active length fits the backing array.
+        self.buffer.split_at(usize::from(self.geometry.len())).0
     }
 
     fn active_slice_mut(&mut self) -> &mut [u8] {
-        self.active_range_mut(0, self.geometry.len() as usize)
-    }
-
-    fn active_range_mut(&mut self, start: usize, end: usize) -> &mut [u8] {
-        self.buffer
-            .get_mut(start..end)
-            .unwrap_or_else(|| unreachable!("validated range out of bounds"))
-    }
-
-    fn active_index_mut(&mut self, index: usize) -> &mut u8 {
-        self.buffer
-            .get_mut(index)
-            .unwrap_or_else(|| unreachable!("validated display index out of bounds"))
+        self.buffer.split_at_mut(usize::from(self.geometry.len())).0
     }
 }
 
@@ -189,7 +176,9 @@ pub struct ScreenCursor<'a> {
 impl fmt::Write for ScreenCursor<'_> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         let written = self.screen.draw_str(self.x, self.y, s);
-        self.x = self.x.saturating_add(written as u8);
+        self.x = self
+            .x
+            .saturating_add(u8::try_from(written).unwrap_or(u8::MAX));
         Ok(())
     }
 }
